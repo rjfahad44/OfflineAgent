@@ -22,7 +22,8 @@ class ModelDownloader(
     private val store: ModelStore,
 ) {
 
-    suspend fun download(url: String, format: ModelFormat, onProgress: (Float) -> Unit) = withContext(Dispatchers.IO) {
+    suspend fun download(url: String, format: ModelFormat, onProgress: (Float) -> Unit): StoredModel =
+        withContext(Dispatchers.IO) {
         val parsed = Uri.parse(url.trim())
         require(parsed.scheme == "https" || parsed.scheme == "http") {
             "Enter a direct http(s) link to a ${format.extension} file"
@@ -62,8 +63,12 @@ class ModelDownloader(
                     when (status) {
                         DownloadManager.STATUS_SUCCESSFUL -> {
                             onProgress(0.99f)
-                            store.importFrom(Uri.fromFile(target), format, onProgress)
-                            return@withContext
+                            return@withContext store.importFrom(
+                                uri = Uri.fromFile(target),
+                                format = format,
+                                preferredName = name,
+                                onProgress = onProgress,
+                            )
                         }
 
                         DownloadManager.STATUS_FAILED -> {
@@ -73,6 +78,7 @@ class ModelDownloader(
                     }
                 }
             }
+            error("Download cancelled")
         } catch (e: kotlinx.coroutines.CancellationException) {
             // The polling loop owns the UI progress; also stop the system transfer.
             runCatching { dm.remove(id) }

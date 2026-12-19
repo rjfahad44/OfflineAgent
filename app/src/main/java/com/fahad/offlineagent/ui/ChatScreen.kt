@@ -10,6 +10,9 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,6 +26,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -31,6 +35,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -44,6 +49,7 @@ import androidx.compose.material.icons.automirrored.outlined.StickyNote2
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.ArrowDownward
+import androidx.compose.material.icons.outlined.ArrowDropDown
 import androidx.compose.material.icons.outlined.ArrowUpward
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.BatteryStd
@@ -62,6 +68,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -90,6 +98,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -107,7 +117,9 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.fahad.offlineagent.data.ModelFormat
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 
 private val Online = Color(0xFF3E9B6B)
 
@@ -165,9 +177,10 @@ fun ChatScreen(vm: ChatViewModel = viewModel(factory = ChatViewModel.Factory)) {
             Box(Modifier.fillMaxSize().padding(padding)) {
                 when (ui.phase) {
                     Phase.NeedsModel -> ModelSetup(ui, vm)
-                    Phase.Loading -> LoadingState()
-                    Phase.Error -> ErrorState(ui.error, vm::loadEngine, vm::selectOtherFormat)
-                    Phase.Ready -> when (ui.screen) {
+                    Phase.Error -> ErrorState(ui.error, vm::loadEngine, vm::chooseAnotherModel)
+                    // Loading runs in the background on the current screen; chat
+                    // input is disabled until the model reports ready.
+                    Phase.Loading, Phase.Ready -> when (ui.screen) {
                         Screen.Chat -> ChatBody(ui, vm)
                         Screen.Notes -> NotesScreen(ui.notes, vm::deleteNote)
                         Screen.Settings -> ui.settings?.let { s ->
@@ -187,7 +200,7 @@ fun ChatScreen(vm: ChatViewModel = viewModel(factory = ChatViewModel.Factory)) {
                                 onCancelModel = vm::cancelModelTask,
                                 onDeleteModel = vm::deleteModel,
                                 onLoadModel = vm::loadEngine,
-                                onSelectFormat = vm::selectModelFormat,
+                                onSelectModel = vm::selectModel,
                             )
                         } ?: LoadingState()
                     }
@@ -201,6 +214,15 @@ fun ChatScreen(vm: ChatViewModel = viewModel(factory = ChatViewModel.Factory)) {
 
 @Composable
 private fun AppTopBar(ui: ChatUiState, onMenu: () -> Unit, vm: ChatViewModel) {
+    var modelMenu by remember { mutableStateOf(false) }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let(vm::importModel)
+    }
+    val s = ui.settings
+    val models = s?.models.orEmpty()
+    val activeName = models.firstOrNull { it.active }?.name
+    val canSwitchModels = ui.modelBusy == ModelBusy.Idle || ui.modelBusy == ModelBusy.Loading
+
     Column(
         Modifier
             .fillMaxWidth()
@@ -222,23 +244,128 @@ private fun AppTopBar(ui: ChatUiState, onMenu: () -> Unit, vm: ChatViewModel) {
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
+                    val subtitle = when {
+                        ui.phase == Phase.NeedsModel -> "No model installed"
+                        s == null -> "Loading model…"
+                        else -> "${activeName ?: s.format.label} · ${s.contextSize} ctx"
+                    }
+                    Box(Modifier.fillMaxWidth()) {
+                        Row(
                             Modifier
-                                .size(5.dp)
-                                .clip(CircleShape)
-                                .background(if (ui.phase == Phase.Ready) Online else MaterialTheme.colorScheme.outline)
-                        )
-                        Spacer(Modifier.width(5.dp))
-                        Text(
-                            when {
-                                ui.phase != Phase.Ready -> "Starting…"
-                                ui.settings?.format == ModelFormat.Gguf -> "GGUF · on-device"
-                                else -> "LiteRT-LM · on-device"
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { modelMenu = true }
+                                .padding(end = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            when (ui.phase) {
+                                Phase.Loading -> CircularProgressIndicator(
+                                    modifier = Modifier.size(10.dp),
+                                    strokeWidth = 1.5.dp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                else -> Box(
+                                    Modifier
+                                        .size(5.dp)
+                                        .clip(CircleShape)
+                                        .background(if (ui.phase == Phase.Ready) Online else MaterialTheme.colorScheme.outline)
+                                )
+                            }
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                subtitle,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            Icon(
+                                Icons.Outlined.ArrowDropDown,
+                                contentDescription = "Change model",
+                                modifier = Modifier.size(18.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = modelMenu,
+                            onDismissRequest = { modelMenu = false },
+                        ) {
+                            if (models.isEmpty()) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            "No added models yet",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    },
+                                    onClick = {},
+                                    enabled = false,
+                                )
+                            } else {
+                                Text(
+                                    "Added models",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                                )
+                                models.forEach { m ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Column {
+                                                Text(
+                                                    m.name,
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                Text(
+                                                    "${m.format.label} · ${m.sizeText}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                )
+                                            }
+                                        },
+                                        leadingIcon = if (m.active) {
+                                            {
+                                                Icon(
+                                                    Icons.Outlined.Check,
+                                                    contentDescription = "Active model",
+                                                    modifier = Modifier.size(18.dp),
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                )
+                                            }
+                                        } else {
+                                            null
+                                        },
+                                        onClick = {
+                                            modelMenu = false
+                                            vm.selectModel(m.id)
+                                        },
+                                        enabled = canSwitchModels,
+                                    )
+                                }
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            }
+                            DropdownMenuItem(
+                                text = { Text("Add model file…") },
+                                onClick = {
+                                    modelMenu = false
+                                    picker.launch(arrayOf("*/*"))
+                                },
+                                enabled = canSwitchModels,
+                            )
+                            if (ui.phase == Phase.Ready || ui.phase == Phase.Loading) {
+                                DropdownMenuItem(
+                                    text = { Text("Manage models") },
+                                    onClick = {
+                                        modelMenu = false
+                                        vm.showSettings()
+                                    },
+                                )
+                            }
+                        }
                     }
                 }
                 IconButton(onClick = vm::newChat, enabled = ui.phase == Phase.Ready) {
@@ -448,32 +575,85 @@ private fun ChatBody(ui: ChatUiState, vm: ChatViewModel) {
     val scope = rememberCoroutineScope()
     var draft by rememberSaveable { mutableStateOf("") }
     val focus = remember { FocusRequester() }
+    val interactive = ui.phase == Phase.Ready
 
-    val atBottom by remember {
-        derivedStateOf {
-            val info = listState.layoutInfo
-            if (info.totalItemsCount == 0) true
-            else {
-                val last = info.visibleItemsInfo.lastOrNull()
-                last != null && last.index >= info.totalItemsCount - 1 &&
-                    last.offset + last.size <= info.viewportEndOffset + 24
+    // Auto-follow ("stick to the bottom") while messages arrive or the reply
+    // streams, but yield as soon as the user scrolls up to read older text.
+    val userGesture = remember { AtomicBoolean(false) }
+    var autoFollow by remember { mutableStateOf(true) }
+    var lastFollowThread by remember { mutableStateOf(ui.activeThreadId) }
+    var lastFollowCount by remember { mutableStateOf(ui.messages.size) }
+
+    val messageCount = ui.messages.size
+    val lastTextLength = ui.messages.lastOrNull()?.text?.length ?: 0
+
+    LaunchedEffect(ui.activeThreadId, messageCount, lastTextLength) {
+        val threadChanged = lastFollowThread != ui.activeThreadId
+        val newMessages = messageCount > lastFollowCount
+        lastFollowThread = ui.activeThreadId
+        lastFollowCount = messageCount
+        if (messageCount == 0) {
+            autoFollow = true
+            return@LaunchedEffect
+        }
+        if (threadChanged || newMessages) autoFollow = true
+        if (!autoFollow) return@LaunchedEffect
+        // Give the list a frame to lay out the new/changed item, then follow.
+        withFrameNanos { }
+        if (!autoFollow || userGesture.get()) return@LaunchedEffect
+        scrollChatToBottom(
+            listState = listState,
+            itemCount = messageCount,
+            animated = !threadChanged,
+        )
+    }
+
+    // Remember when scrolling was started by the user (drag / fling), so
+    // programmatic auto-scroll never flips the follow flag.
+    LaunchedEffect(listState) {
+        listState.interactionSource.interactions.collect { interaction ->
+            if (interaction is DragInteraction.Start) userGesture.set(true)
+        }
+    }
+
+    // User-driven scrolling updates whether we keep following; it settles when
+    // the drag/fling ends.
+    LaunchedEffect(listState) {
+        var gestureScrolling = false
+        snapshotFlow<Triple<Int, Int, Boolean>> {
+            Triple(
+                listState.firstVisibleItemIndex,
+                listState.firstVisibleItemScrollOffset,
+                listState.isScrollInProgress,
+            )
+        }
+            .distinctUntilChanged()
+            .collect { sample ->
+                val scrolling = sample.third
+                if (userGesture.get() && scrolling) gestureScrolling = true
+                if (gestureScrolling && userGesture.get()) {
+                    autoFollow = listState.isNearBottom()
+                    if (!scrolling) {
+                        gestureScrolling = false
+                        userGesture.set(false)
+                    }
+                }
             }
-        }
     }
 
-    val tail = ui.messages.lastOrNull()?.text?.length ?: 0
-    LaunchedEffect(ui.messages.size, tail) {
-        if (ui.messages.isNotEmpty() && atBottom) {
-            listState.scrollToItem(ui.messages.lastIndex)
-        }
-    }
+    val nearBottom by remember { derivedStateOf { listState.isNearBottom() } }
 
     Column(Modifier.fillMaxSize()) {
         Box(Modifier.weight(1f)) {
             if (ui.messages.isEmpty()) {
                 EmptyState(
                     modifier = Modifier.fillMaxSize(),
-                    onPick = { draft = it; focus.requestFocus() },
+                    onPick = {
+                        if (interactive) {
+                            draft = it
+                            focus.requestFocus()
+                        }
+                    },
                 )
             } else {
                 LazyColumn(
@@ -486,9 +666,19 @@ private fun ChatBody(ui: ChatUiState, vm: ChatViewModel) {
                 }
             }
 
-            if (ui.messages.size > 2 && !atBottom) {
+            if (ui.messages.size > 2 && !nearBottom) {
                 SmallFloatingActionButton(
-                    onClick = { scope.launch { listState.animateScrollToItem(ui.messages.lastIndex) } },
+                    onClick = {
+                        userGesture.set(false)
+                        autoFollow = true
+                        scope.launch {
+                            scrollChatToBottom(
+                                listState = listState,
+                                itemCount = ui.messages.size,
+                                animated = true,
+                            )
+                        }
+                    },
                     modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 10.dp),
                     containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
                     contentColor = MaterialTheme.colorScheme.onSurface,
@@ -505,11 +695,57 @@ private fun ChatBody(ui: ChatUiState, vm: ChatViewModel) {
             Composer(
                 value = draft,
                 onValueChange = { draft = it },
+                enabled = interactive,
                 generating = ui.generating,
                 focus = focus,
-                onSend = { vm.send(it); draft = "" },
+                onSend = {
+                    draft = ""
+                    userGesture.set(false)
+                    autoFollow = true
+                    vm.send(it)
+                },
                 onStop = vm::stop,
             )
+        }
+    }
+}
+
+private fun LazyListState.isNearBottom(thresholdPx: Float = 120f): Boolean {
+    val info = layoutInfo
+    if (info.totalItemsCount == 0) return true
+    val last = info.visibleItemsInfo.lastOrNull() ?: return false
+    val viewportEnd = info.viewportEndOffset - info.afterContentPadding
+    return last.index >= info.totalItemsCount - 1 &&
+        last.offset + last.size <= viewportEnd + thresholdPx
+}
+
+/**
+ * Scrolls the chat to the true end of the list (bottom of the last item, even
+ * when that item is taller than the viewport).
+ */
+private suspend fun scrollChatToBottom(
+    listState: LazyListState,
+    itemCount: Int,
+    animated: Boolean,
+) {
+    if (itemCount <= 0) return
+    val lastIndex = itemCount - 1
+    var info = listState.layoutInfo
+    var lastVisible = info.visibleItemsInfo.lastOrNull()
+    if (lastVisible == null || lastVisible.index < lastIndex) {
+        if (animated) listState.animateScrollToItem(lastIndex) else listState.scrollToItem(lastIndex)
+        withFrameNanos { }
+        info = listState.layoutInfo
+        lastVisible = info.visibleItemsInfo.lastOrNull()
+    }
+    val endItem = lastVisible?.takeIf { it.index == lastIndex } ?: return
+    val viewportEnd = info.viewportEndOffset - info.afterContentPadding
+    val gap = endItem.offset + endItem.size - viewportEnd
+    if (gap > 0) {
+        if (animated) {
+            listState.animateScrollBy(gap.toFloat(), tween(durationMillis = 150))
+        } else {
+            listState.scrollBy(gap.toFloat())
         }
     }
 }
@@ -751,6 +987,7 @@ private fun TypingDots() {
 private fun Composer(
     value: String,
     onValueChange: (String) -> Unit,
+    enabled: Boolean,
     generating: Boolean,
     focus: FocusRequester,
     onSend: (String) -> Unit,
@@ -776,6 +1013,7 @@ private fun Composer(
                 BasicTextField(
                     value = value,
                     onValueChange = onValueChange,
+                    enabled = enabled,
                     modifier = Modifier.weight(1f).padding(vertical = 8.dp).focusRequester(focus),
                     textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
                     cursorBrush = SolidColor(MaterialTheme.colorScheme.onSurface),
@@ -784,7 +1022,7 @@ private fun Composer(
                         Box {
                             if (value.isEmpty()) {
                                 Text(
-                                    "Message Offline Agent…",
+                                    if (enabled) "Message Offline Agent…" else "Loading model…",
                                     style = MaterialTheme.typography.bodyLarge,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
                                 )
@@ -809,7 +1047,7 @@ private fun Composer(
                 } else {
                     FilledIconButton(
                         onClick = { onSend(value) },
-                        enabled = value.isNotBlank(),
+                        enabled = enabled && value.isNotBlank(),
                         modifier = Modifier.size(36.dp),
                         shape = CircleShape,
                         colors = IconButtonDefaults.filledIconButtonColors(
@@ -855,9 +1093,9 @@ private fun Centered(content: @Composable ColumnScope.() -> Unit) = Column(
 @Composable
 private fun ModelSetup(ui: ChatUiState, vm: ChatViewModel) {
     val progress = ui.modelProgress
-    val format = ui.settings?.format ?: ModelFormat.LiteRtLm
-    val otherInstalled = ui.settings?.slots?.firstOrNull { it.format != format && it.installed }
+    val models = ui.settings?.models.orEmpty()
     val importing = ui.modelBusy == ModelBusy.Importing
+    val busy = ui.modelBusy != ModelBusy.Idle
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let(vm::importModel)
@@ -882,21 +1120,60 @@ private fun ModelSetup(ui: ChatUiState, vm: ChatViewModel) {
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
         )
-        Spacer(Modifier.height(18.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            ModelFormat.entries.forEach { f ->
-                val installed = ui.settings?.slots?.firstOrNull { it.format == f }?.installed == true
-                FilterChip(
-                    selected = format == f,
-                    onClick = { vm.selectModelFormat(f) },
-                    enabled = !importing && ui.modelBusy == ModelBusy.Idle,
-                    label = { Text(if (installed) "${f.label} ✓" else f.label) },
-                    shape = RoundedCornerShape(10.dp),
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = MaterialTheme.colorScheme.primary,
-                        selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
-                    ),
-                )
+        if (models.isNotEmpty()) {
+            Spacer(Modifier.height(18.dp))
+            Text(
+                "Previously added models",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(8.dp))
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 220.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                models.forEach { m ->
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (m.active) MaterialTheme.colorScheme.surfaceContainerHigh else MaterialTheme.colorScheme.surfaceContainerLow,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable(enabled = !busy) { vm.selectModel(m.id) },
+                    ) {
+                        Row(
+                            Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    m.name,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    "${m.format.label} · ${m.sizeText}" + if (m.active) " · Active" else "",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (m.active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                )
+                            }
+                            if (m.active) {
+                                Icon(
+                                    Icons.Outlined.Check,
+                                    contentDescription = "Active model",
+                                    modifier = Modifier.size(18.dp),
+                                    tint = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
         Spacer(Modifier.height(20.dp))
@@ -912,6 +1189,7 @@ private fun ModelSetup(ui: ChatUiState, vm: ChatViewModel) {
         if (progress == null && !importing) {
             Button(
                 onClick = { picker.launch(arrayOf("*/*")) },
+                enabled = !busy,
                 shape = RoundedCornerShape(14.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = MaterialTheme.colorScheme.primary,
@@ -924,23 +1202,19 @@ private fun ModelSetup(ui: ChatUiState, vm: ChatViewModel) {
                 modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(4.dp)),
             )
             Spacer(Modifier.height(10.dp))
+            val prefix = if (ui.modelBusy == ModelBusy.Downloading) "Downloading model… " else "Copying model… "
             Text(
-                "Copying model… ${((progress ?: 0f) * 100).toInt()}%",
+                prefix + "${((progress ?: 0f) * 100).toInt()}%",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        if (otherInstalled != null && progress == null && ui.modelBusy == ModelBusy.Idle) {
-            Spacer(Modifier.height(8.dp))
-            TextButton(onClick = { vm.selectModelFormat(otherInstalled.format) }) {
-                Text("Use installed ${otherInstalled.format.label} model")
-            }
-        }
         Spacer(Modifier.height(14.dp))
         Text(
-            "You can switch engines or replace it later from Settings.",
+            "Added models stay on this phone so you can switch back anytime from Settings.",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+            textAlign = TextAlign.Center,
         )
     }
 }

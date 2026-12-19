@@ -13,9 +13,11 @@ import com.fahad.offlineagent.data.HistoryDao
 import com.fahad.offlineagent.data.MessageEntity
 import com.fahad.offlineagent.data.ModelDownloader
 import com.fahad.offlineagent.data.ModelFormat
+import com.fahad.offlineagent.data.ModelLimits
 import com.fahad.offlineagent.data.ModelStore
 import com.fahad.offlineagent.data.NoteDao
 import com.fahad.offlineagent.data.SettingsStore
+import com.fahad.offlineagent.data.StoredModel
 import com.fahad.offlineagent.data.ThemeMode
 import com.fahad.offlineagent.data.ThreadEntity
 import kotlinx.coroutines.CancellationException
@@ -41,11 +43,14 @@ data class ChatMessage(val id: Long, val role: Role, val text: String, val strea
 
 data class ThreadUi(val id: Long, val title: String, val updatedAt: Long)
 data class NoteUi(val id: Long, val text: String, val createdAt: Long)
-data class ModelSlotUi(
+/** One entry of the previously added model library. */
+data class ModelItemUi(
+    val id: String,
+    val name: String,
     val format: ModelFormat,
-    val info: String,
-    val bytes: Long,
-    val installed: Boolean,
+    val sizeBytes: Long,
+    val sizeText: String,
+    val active: Boolean,
 )
 
 data class SettingsUi(
@@ -53,13 +58,20 @@ data class SettingsUi(
     val topK: Int,
     val topP: Float,
     val customPrompt: String?,
-    /** Engine currently selected (also the one loaded when [ChatUiState.phase] is Ready). */
+    /** Engine of the active model (or the preferred one when none is added yet). */
     val format: ModelFormat,
-    /** Installed state / size for every engine slot. */
-    val slots: List<ModelSlotUi>,
+    /** Previously added models, newest first. */
+    val models: List<ModelItemUi>,
     val modelInfo: String,
     val modelBytes: Long,
     val theme: ThemeMode,
+    /** Context window in tokens, clamped to the active model's supported range. */
+    val contextSize: Int,
+    val contextMin: Int,
+    val contextMax: Int,
+    val contextStep: Int,
+    /** False when the active model has a fixed context window. */
+    val contextAdjustable: Boolean,
 )
 
 @Immutable
@@ -89,175 +101,283 @@ class ChatViewModel(
     private val notes: NoteDao,
 ) : ViewModel() {
 
-    private val _ui = MutableStateFlow(ChatUiState(settings = buildSettingsUi()))
+    @Volatile
+    private var modelLimits: ModelLimits = ModelLimits.Default
+
+    private val initialSnapshot = settings.get()
+    private val initialActive = store.resolveActive(initialSnapshot.activeModelId, initialSnapshot.modelFormat)
+
+    private val _ui = MutableStateFlow(
+        ChatUiState(
+            phase = if (initialActive != null) Phase.Loading else Phase.NeedsModel,
+            settings = buildSettingsUi(
+                limits = ModelLimits.Default,
+                s = initialSnapshot,
+                models = store.list(),
+                active = initialActive,
+            ),
+        )
+    )
     val ui: StateFlow<ChatUiState> = _ui.asStateFlow()
 
     private var genJob: Job? = null
     private var modelJob: Job? = null
+    private var settingsJob: Job? = null
     private var nextId = 0L
     private var currentTitle: String? = null
 
     init {
-        val preferred = settings.get().modelFormat
-        val installed = if (store.isInstalled(preferred)) preferred
-        else ModelFormat.entries.firstOrNull { it != preferred && store.isInstalled(it) }
-        if (installed != null) {
-            if (installed != preferred) {
-                settings.update(modelFormat = installed)
-                _ui.update { it.copy(settings = buildSettingsUi()) }
+        val active = initialActive
+        if (active != null) {
+            if (initialSnapshot.activeModelId != active.id || initialSnapshot.modelFormat != active.format) {
+                settings.update(activeModelId = active.id, modelFormat = active.format)
             }
             loadEngine()
-        } else {
-            _ui.update { it.copy(phase = Phase.NeedsModel) }
         }
         loadSettings()
     }
 
-    private fun buildSettingsUi(): SettingsUi {
-        val s = settings.get()
-        val format = s.modelFormat
-        val slots = ModelFormat.entries.map { f ->
-            ModelSlotUi(
-                format = f,
-                info = store.humanSize(f),
-                bytes = store.modelSizeBytes(f),
-                installed = store.isInstalled(f),
-            )
-        }
-        return SettingsUi(
-            temperature = s.temperature,
-            topK = s.topK,
-            topP = s.topP,
-            customPrompt = s.customPrompt,
-            format = format,
-            slots = slots,
-            modelInfo = store.humanSize(format),
-            modelBytes = store.modelSizeBytes(format),
-            theme = settings.theme.value,
+    private fun buildModelItems(
+        models: List<StoredModel>,
+        active: StoredModel?,
+    ): List<ModelItemUi> = models.map { m ->
+        ModelItemUi(
+            id = m.id,
+            name = m.name,
+            format = m.format,
+            sizeBytes = m.sizeBytes,
+            sizeText = ModelStore.humanSize(m.sizeBytes),
+            active = m.id == active?.id,
         )
     }
 
+    private fun activeModelInfo(active: StoredModel?): String =
+        active?.let { "${ModelStore.humanSize(it.sizeBytes)} · ${it.name}" } ?: "No model installed"
+
+    private fun buildSettingsUi(
+        limits: ModelLimits = modelLimits,
+        s: SettingsStore.Snapshot = settings.get(),
+        models: List<StoredModel> = store.list(),
+        active: StoredModel? = store.resolveActive(s.activeModelId, s.modelFormat),
+    ): SettingsUi = SettingsUi(
+        temperature = s.temperature,
+        topK = s.topK,
+        topP = s.topP,
+        customPrompt = s.customPrompt,
+        format = active?.format ?: s.modelFormat,
+        models = buildModelItems(models, active),
+        modelInfo = activeModelInfo(active),
+        modelBytes = active?.sizeBytes ?: 0L,
+        theme = settings.theme.value,
+        contextSize = limits.clamp(s.contextSize),
+        contextMin = limits.min,
+        contextMax = limits.max,
+        contextStep = limits.step,
+        contextAdjustable = limits.adjustable,
+    )
+
+    /** Updates the model parts of the settings UI immediately after a selection/import. */
+    private fun applyActiveModelUi(active: StoredModel?, models: List<StoredModel> = store.list()) {
+        _ui.update { state ->
+            val s = state.settings ?: return@update state
+            state.copy(
+                settings = s.copy(
+                    format = active?.format ?: s.format,
+                    models = buildModelItems(models, active),
+                    modelInfo = activeModelInfo(active),
+                    modelBytes = active?.sizeBytes ?: 0L,
+                ),
+            )
+        }
+    }
+
+    /** Runs a model lifecycle operation as the single tracked model job. */
+    private fun startModelJob(block: suspend () -> Unit) {
+        val previous = modelJob
+        previous?.cancel()
+        modelJob = viewModelScope.launch {
+            previous?.join()
+            block()
+        }
+    }
+
     fun loadEngine() {
-        _ui.update { it.copy(phase = Phase.Loading, error = null) }
-        viewModelScope.launch {
-            runCatching { agent.initialize() }
-                .onSuccess {
-                    _ui.update {
-                        it.copy(
-                            phase = Phase.Ready,
-                            modelBusy = ModelBusy.Idle,
-                            modelProgress = null,
-                            generating = false,
-                        )
-                    }
-                    loadSettings()
-                    restoreLastThread()
+        _ui.update {
+            it.copy(
+                phase = Phase.Loading,
+                modelBusy = ModelBusy.Loading,
+                modelProgress = null,
+                error = null,
+                notice = null,
+            )
+        }
+        startModelJob {
+            val failure: Throwable? = try {
+                agent.initialize()
+                null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                t
+            }
+            currentCoroutineContext().ensureActive()
+            if (failure == null) {
+                _ui.update {
+                    it.copy(
+                        phase = Phase.Ready,
+                        modelBusy = ModelBusy.Idle,
+                        modelProgress = null,
+                        generating = false,
+                    )
                 }
-                .onFailure { e -> _ui.update { it.copy(phase = Phase.Error, error = e.message) } }
+                loadSettings()
+                restoreLastThread()
+            } else {
+                _ui.update {
+                    it.copy(
+                        phase = Phase.Error,
+                        modelBusy = ModelBusy.Idle,
+                        modelProgress = null,
+                        generating = false,
+                        error = failure.message ?: "Could not load the model",
+                    )
+                }
+            }
         }
     }
 
     // ---- Model management -------------------------------------------------
 
-    /** Switches the active engine; loads it if installed, otherwise asks for a file. */
-    fun selectModelFormat(format: ModelFormat) {
-        val current = settings.get().modelFormat
-        if (format == current && _ui.value.phase == Phase.Ready) return
+    /** Switches to an already-added model and reloads the engine with it. */
+    fun selectModel(id: String) {
+        val model = store.find(id) ?: return
+        val snap = settings.get()
+        val current = store.resolveActive(snap.activeModelId, snap.modelFormat)
+        if (current?.id == model.id && _ui.value.phase == Phase.Ready) return
+        if (current?.id == model.id && _ui.value.phase == Phase.Loading) return
 
-        modelJob?.cancel()
-        genJob?.cancel()
-        settings.update(modelFormat = format)
-        _ui.update {
-            it.copy(
-                settings = it.settings?.copy(
-                    format = format,
-                    modelInfo = store.humanSize(format),
-                    modelBytes = store.modelSizeBytes(format),
-                ),
-                notice = null,
-                error = null,
-            )
-        }
-
-        if (store.isInstalled(format)) {
-            viewModelScope.launch { reloadModel() }
-        } else {
-            if (_ui.value.phase == Phase.Ready) {
-                _ui.update { it.copy(phase = Phase.Loading, modelBusy = ModelBusy.Idle, modelProgress = null) }
-            }
-            viewModelScope.launch {
-                genJob?.cancelAndJoin()
-                agent.close()
-                _ui.update {
-                    it.copy(
-                        phase = Phase.NeedsModel,
-                        modelBusy = ModelBusy.Idle,
-                        modelProgress = null,
-                        messages = emptyList(),
-                        activeThreadId = null,
-                        modelThreadId = null,
-                        generating = false,
-                    )
-                }
-                loadSettings()
-            }
-        }
+        settings.update(activeModelId = model.id, modelFormat = model.format)
+        applyActiveModelUi(model)
+        _ui.update { it.copy(notice = null, error = null) }
+        startModelJob { reloadModel() }
+        loadSettings()
     }
 
-    /** Error screen escape hatch: switch to the other engine slot. */
-    fun selectOtherFormat() {
-        val current = settings.get().modelFormat
-        val other = ModelFormat.entries.firstOrNull { it != current } ?: return
-        selectModelFormat(other)
+    /**
+     * Error escape hatch: close whatever failed and open the model picker
+     * (added models list + file chooser) instead of blindly switching to the
+     * other engine.
+     */
+    fun chooseAnotherModel() {
+        val g = genJob
+        genJob = null
+        g?.cancel()
+        _ui.update {
+            it.copy(
+                phase = Phase.Loading,
+                modelBusy = ModelBusy.Loading,
+                modelProgress = null,
+                generating = false,
+                error = null,
+                notice = null,
+                screen = Screen.Chat,
+            )
+        }
+        startModelJob {
+            g?.cancelAndJoin()
+            agent.close()
+            currentCoroutineContext().ensureActive()
+            _ui.update {
+                it.copy(
+                    phase = Phase.NeedsModel,
+                    modelBusy = ModelBusy.Idle,
+                    modelProgress = null,
+                    messages = emptyList(),
+                    activeThreadId = null,
+                    modelThreadId = null,
+                    generating = false,
+                )
+            }
+            loadSettings()
+        }
     }
 
     fun importModel(uri: Uri) {
-        modelJob?.cancel()
-        genJob?.cancel()
         _ui.update { it.copy(modelBusy = ModelBusy.Importing, modelProgress = 0f, error = null, notice = null) }
-        modelJob = viewModelScope.launch {
-            runCatching {
+        startModelJob {
+            try {
                 val format = withContext(Dispatchers.IO) { store.detectFormat(uri) }
-                store.importFrom(uri, format) { p -> _ui.update { s -> s.copy(modelProgress = p) } }
+                val model = store.importFrom(uri, format) { p -> _ui.update { s -> s.copy(modelProgress = p) } }
                 currentCoroutineContext().ensureActive()
-                settings.update(modelFormat = format)
+                settings.update(activeModelId = model.id, modelFormat = model.format)
+                applyActiveModelUi(model)
+                loadSettings()
                 reloadModel()
-            }.onFailure { e ->
-                if (e is CancellationException) throw e
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
                 _ui.update {
-                    it.copy(modelBusy = ModelBusy.Idle, modelProgress = null, error = e.message)
+                    it.copy(
+                        modelBusy = ModelBusy.Idle,
+                        modelProgress = null,
+                        error = t.message ?: "Could not import the model",
+                    )
                 }
             }
         }
     }
 
     fun downloadModel(url: String, format: ModelFormat) {
-        modelJob?.cancel()
-        genJob?.cancel()
         _ui.update { it.copy(modelBusy = ModelBusy.Downloading, modelProgress = 0f, error = null, notice = null) }
-        modelJob = viewModelScope.launch {
-            runCatching {
-                downloader.download(url, format) { p -> _ui.update { s -> s.copy(modelProgress = p) } }
+        startModelJob {
+            try {
+                val model = downloader.download(url, format) { p -> _ui.update { s -> s.copy(modelProgress = p) } }
                 currentCoroutineContext().ensureActive()
-                settings.update(modelFormat = format)
-                _ui.update { it.copy(modelBusy = ModelBusy.Loading, modelProgress = null) }
+                settings.update(activeModelId = model.id, modelFormat = model.format)
+                applyActiveModelUi(model)
+                loadSettings()
                 reloadModel()
-            }.onFailure { e ->
-                if (e is CancellationException) throw e
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
                 _ui.update {
-                    it.copy(modelBusy = ModelBusy.Idle, modelProgress = null, error = e.message)
+                    it.copy(
+                        modelBusy = ModelBusy.Idle,
+                        modelProgress = null,
+                        error = t.message ?: "Could not download the model",
+                    )
                 }
             }
         }
     }
 
     fun cancelModelTask() {
-        modelJob?.cancel()
+        val job = modelJob ?: return
+        modelJob = null
+        job.cancel()
         _ui.update { it.copy(modelBusy = ModelBusy.Idle, modelProgress = null) }
+        viewModelScope.launch {
+            job.join()
+            _ui.update { s ->
+                if (modelJob != null || s.phase != Phase.Loading) s
+                else if (agent.isLoaded) {
+                    s.copy(phase = Phase.Ready, modelBusy = ModelBusy.Idle, modelProgress = null)
+                } else {
+                    s.copy(
+                        phase = Phase.Error,
+                        modelBusy = ModelBusy.Idle,
+                        modelProgress = null,
+                        error = s.error ?: "Model loading cancelled",
+                    )
+                }
+            }
+        }
     }
 
     private suspend fun reloadModel() {
-        genJob?.cancelAndJoin()
+        val g = genJob
+        genJob = null
+        g?.cancelAndJoin()
         _ui.update {
             it.copy(
                 phase = Phase.Loading,
@@ -268,59 +388,86 @@ class ChatViewModel(
                 notice = null,
             )
         }
-        val result = runCatching { agent.reload() }
+        val failure: Throwable? = try {
+            agent.reload()
+            null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            t
+        }
         currentCoroutineContext().ensureActive()
-        result
-            .onSuccess {
-                _ui.update {
-                    it.copy(
-                        phase = Phase.Ready,
-                        modelBusy = ModelBusy.Idle,
-                        modelProgress = null,
-                        notice = "Model ready",
-                        messages = emptyList(),
-                        activeThreadId = null,
-                        modelThreadId = null,
-                        generating = false,
-                        error = null,
-                    )
-                }
-                loadSettings()
+        if (failure == null) {
+            _ui.update {
+                it.copy(
+                    phase = Phase.Ready,
+                    modelBusy = ModelBusy.Idle,
+                    modelProgress = null,
+                    notice = "Model ready",
+                    messages = emptyList(),
+                    activeThreadId = null,
+                    modelThreadId = null,
+                    generating = false,
+                    error = null,
+                )
             }
-            .onFailure { e ->
-                _ui.update {
-                    it.copy(
-                        phase = Phase.Error,
-                        modelBusy = ModelBusy.Idle,
-                        modelProgress = null,
-                        error = e.message,
-                        generating = false,
-                    )
-                }
+            loadSettings()
+        } else {
+            _ui.update {
+                it.copy(
+                    phase = Phase.Error,
+                    modelBusy = ModelBusy.Idle,
+                    modelProgress = null,
+                    error = failure.message ?: "Could not load the model",
+                    generating = false,
+                )
             }
+        }
     }
 
-    fun deleteModel() = removeCurrentModel()
+    /** Removes an added model; deleting the active one loads the next model (if any). */
+    fun deleteModel(id: String) {
+        val target = store.find(id) ?: return
+        val snap = settings.get()
+        val active = store.resolveActive(snap.activeModelId, snap.modelFormat)
+        if (active != null && target.id != active.id) {
+            viewModelScope.launch {
+                withContext(Dispatchers.IO) { store.delete(target) }
+                loadSettings()
+            }
+            return
+        }
+        removeActiveModel(target)
+    }
 
-    /** Error screen escape hatch: drop the broken file and pick another model. */
-    fun removeBrokenModel() = removeCurrentModel()
-
-    private fun removeCurrentModel() {
-        val oldModelJob = modelJob
-        oldModelJob?.cancel()
-        genJob?.cancel()
-        val format = settings.get().modelFormat
-        val next = ModelFormat.entries.firstOrNull { it != format && store.isInstalled(it) }
-        _ui.update { it.copy(modelBusy = ModelBusy.Loading, modelProgress = null, error = null, notice = null) }
-        viewModelScope.launch {
-            genJob?.cancelAndJoin()
-            oldModelJob?.join()
+    private fun removeActiveModel(target: StoredModel) {
+        val next = store.list().firstOrNull { it.id != target.id }
+        val g = genJob
+        genJob = null
+        g?.cancel()
+        _ui.update {
+            it.copy(
+                phase = Phase.Loading,
+                modelBusy = ModelBusy.Loading,
+                modelProgress = null,
+                generating = false,
+                error = null,
+                notice = null,
+            )
+        }
+        startModelJob {
+            g?.cancelAndJoin()
             agent.close()
-            withContext(Dispatchers.IO) { store.delete(format) }
+            currentCoroutineContext().ensureActive()
+            withContext(Dispatchers.IO) { store.delete(target) }
             if (next != null) {
-                settings.update(modelFormat = next)
+                settings.update(activeModelId = next.id, modelFormat = next.format)
+                applyActiveModelUi(next)
+                loadSettings()
                 reloadModel()
             } else {
+                settings.clearActiveModel()
+                val all = store.list()
                 _ui.update {
                     it.copy(
                         phase = Phase.NeedsModel,
@@ -332,6 +479,11 @@ class ChatViewModel(
                         generating = false,
                         notice = "Model deleted",
                         error = null,
+                        settings = it.settings?.copy(
+                            models = buildModelItems(all, null),
+                            modelInfo = activeModelInfo(null),
+                            modelBytes = 0L,
+                        ),
                     )
                 }
                 loadSettings()
@@ -525,14 +677,54 @@ class ChatViewModel(
 
     // ---- Settings ---------------------------------------------------------
 
-    fun loadSettings() = viewModelScope.launch(Dispatchers.IO) {
-        val ui = buildSettingsUi()
-        _ui.update { it.copy(settings = ui) }
+    fun loadSettings() {
+        val previous = settingsJob
+        previous?.cancel()
+        settingsJob = viewModelScope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                val snap = settings.get()
+                val models = store.list()
+                val active = store.resolveActive(snap.activeModelId, snap.modelFormat)
+                var effective = snap
+                if (active != null && (snap.activeModelId != active.id || snap.modelFormat != active.format)) {
+                    settings.update(activeModelId = active.id, modelFormat = active.format)
+                    effective = snap.copy(activeModelId = active.id, modelFormat = active.format)
+                }
+                val limits = active?.let { ModelLimits.forFile(it.format, store.fileFor(it)) }
+                    ?: ModelLimits.Default
+                limits to buildSettingsUi(limits, effective, models, active)
+            }
+            modelLimits = loaded.first
+            _ui.update { it.copy(settings = loaded.second) }
+        }
     }
 
-    fun saveSettings(temperature: Float, topK: Int, topP: Float, prompt: String) {
-        settings.update(temperature = temperature, topK = topK, topP = topP, customPrompt = prompt.ifBlank { null })
-        viewModelScope.launch { agent.applySettings() }
+    fun saveSettings(temperature: Float, topK: Int, topP: Float, prompt: String, contextSize: Int) {
+        val previous = settings.get()
+        val clampedContext = modelLimits.clamp(contextSize)
+        settings.update(
+            temperature = temperature,
+            topK = topK,
+            topP = topP,
+            customPrompt = prompt.ifBlank { null },
+            contextSize = clampedContext,
+        )
+        val contextChanged = modelLimits.clamp(previous.contextSize) != clampedContext
+        val phase = _ui.value.phase
+        if (contextChanged && (phase == Phase.Ready || phase == Phase.Loading)) {
+            // Context size is fixed when the engine initialises: reload the active model.
+            startModelJob { reloadModel() }
+        } else {
+            viewModelScope.launch {
+                try {
+                    agent.applySettings()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    // Keep the current conversation if re-applying settings failed.
+                }
+            }
+        }
         loadSettings()
     }
 

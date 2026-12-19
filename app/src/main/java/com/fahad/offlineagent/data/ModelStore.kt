@@ -6,58 +6,167 @@ import android.provider.OpenableColumns
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
+import java.util.Locale
 import kotlin.coroutines.coroutineContext
 
+/** A model file the user added to the app (imported or downloaded). */
+data class StoredModel(
+    val id: String,
+    val name: String,
+    val format: ModelFormat,
+    val fileName: String,
+    val sizeBytes: Long,
+    val addedAt: Long,
+)
+
 /**
- * Keeps one model per engine in app-private storage:
- *  - model.litertlm for LiteRT-LM
- *  - model.gguf for llama.cpp
- * Both may be installed at once. The user picks a file once (from Downloads,
- * SD card, etc.), no network needed.
+ * Keeps the user's model library in app-private storage. Every model the user
+ * imports or downloads is kept (each file is named after a stable id) so the
+ * previously added models stay listed and can be switched without picking the
+ * file again. The active model is remembered in [SettingsStore].
+ *
+ * Older installs that only have fixed `model.litertlm` / `model.gguf` files are
+ * migrated into the library on first read.
  */
 class ModelStore(private val context: Context) {
-    private val dir get() = File(context.filesDir, "models").apply { mkdirs() }
+    private val appContext = context.applicationContext
+    private val dir: File get() = File(appContext.filesDir, "models").apply { mkdirs() }
+    private val prefs get() = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val lock = Any()
 
-    fun fileFor(format: ModelFormat): File = File(dir, format.fileName)
+    @Volatile
+    private var cache: List<StoredModel>? = null
 
-    private fun partFile(format: ModelFormat): File = File(dir, "${format.fileName}.part")
+    fun fileFor(model: StoredModel): File = File(dir, model.fileName)
 
-    fun isInstalled(format: ModelFormat): Boolean =
-        fileFor(format).let { it.exists() && it.length() > 0 }
+    /** All added models, newest first. Entries whose file is gone are dropped. */
+    fun list(): List<StoredModel> = synchronized(lock) { loadLocked() }
 
-    fun modelSizeBytes(format: ModelFormat): Long =
-        if (isInstalled(format)) fileFor(format).length() else 0L
+    fun find(id: String): StoredModel? = list().firstOrNull { it.id == id }
 
-    fun humanSize(format: ModelFormat): String {
-        val bytes = modelSizeBytes(format)
-        if (bytes <= 0) return "No model installed"
-        val mb = bytes / (1024.0 * 1024.0)
-        val size = if (mb >= 1024) "%.2f GB".format(mb / 1024.0) else "%.0f MB".format(mb)
-        return "$size · ${fileFor(format).name}"
+    /**
+     * Picks the active model: the remembered [modelId] when it still exists,
+     * otherwise the newest model of [preferredFormat], otherwise any model.
+     */
+    fun resolveActive(modelId: String?, preferredFormat: ModelFormat): StoredModel? {
+        val all = list()
+        if (all.isEmpty()) return null
+        if (modelId != null) all.firstOrNull { it.id == modelId }?.let { return it }
+        return all.filter { it.format == preferredFormat }.maxByOrNull { it.addedAt }
+            ?: all.maxByOrNull { it.addedAt }
     }
 
-    /** Removes the installed model of [format] (and any partial copy). */
-    fun delete(format: ModelFormat) {
-        val f = fileFor(format)
-        if (f.exists()) f.delete()
-        val p = partFile(format)
-        if (p.exists()) p.delete()
+    private fun loadLocked(): List<StoredModel> {
+        cache?.let { return it }
+        val stored = readRegistry().toMutableList()
+        var changed = false
+        // Migrate the old fixed-name slots into the library.
+        for (format in ModelFormat.entries) {
+            val legacy = File(dir, format.fileName)
+            if (!legacy.exists() || legacy.length() <= 0L) continue
+            if (stored.any { it.fileName == format.fileName }) continue
+            val id = "legacy-${format.name.lowercase(Locale.US)}"
+            if (stored.any { it.id == id }) continue
+            stored += StoredModel(
+                id = id,
+                name = format.fileName,
+                format = format,
+                fileName = format.fileName,
+                sizeBytes = legacy.length(),
+                addedAt = legacy.lastModified(),
+            )
+            changed = true
+        }
+        val valid = stored
+            .filter { it.fileName.isNotBlank() && fileFor(it).let { f -> f.exists() && f.length() > 0 } }
+            .sortedByDescending { it.addedAt }
+        if (changed || valid != stored) writeRegistry(valid)
+        cache = valid
+        return valid
+    }
+
+    private fun readRegistry(): List<StoredModel> {
+        val raw = prefs.getString(KEY_MODELS, null) ?: return emptyList()
+        val array = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+        val out = ArrayList<StoredModel>(array.length())
+        for (i in 0 until array.length()) {
+            val o = array.optJSONObject(i) ?: continue
+            val id = o.optString("id").takeIf { it.isNotBlank() } ?: continue
+            val format = runCatching { ModelFormat.valueOf(o.optString("format")) }.getOrNull() ?: continue
+            val fileName = o.optString("fileName").takeIf { it.isNotBlank() } ?: continue
+            val name = o.optString("name").takeIf { it.isNotBlank() } ?: fileName
+            out += StoredModel(
+                id = id,
+                name = name,
+                format = format,
+                fileName = fileName,
+                sizeBytes = o.optLong("sizeBytes", 0L).coerceAtLeast(0L),
+                addedAt = o.optLong("addedAt", 0L),
+            )
+        }
+        return out
+    }
+
+    private fun writeRegistry(models: List<StoredModel>) {
+        val array = JSONArray()
+        for (m in models) {
+            array.put(
+                JSONObject()
+                    .put("id", m.id)
+                    .put("name", m.name)
+                    .put("format", m.format.name)
+                    .put("fileName", m.fileName)
+                    .put("sizeBytes", m.sizeBytes)
+                    .put("addedAt", m.addedAt)
+            )
+        }
+        prefs.edit().putString(KEY_MODELS, array.toString()).apply()
+    }
+
+    private fun nextIdLocked(existing: List<StoredModel>): String {
+        val base = "m" + System.currentTimeMillis().toString(36)
+        var id = base
+        var n = 1
+        while (existing.any { it.id == id }) id = "$base-${n++}"
+        return id
+    }
+
+    /** Removes the model from the library and deletes its file. */
+    fun delete(model: StoredModel) {
+        synchronized(lock) {
+            val current = loadLocked()
+            val entry = current.firstOrNull { it.id == model.id } ?: return
+            val file = fileFor(entry)
+            if (file.exists()) file.delete()
+            val updated = current.filterNot { it.id == entry.id }
+            writeRegistry(updated)
+            cache = updated
+        }
     }
 
     /** Best-effort detection of which engine a picked file belongs to. */
     fun detectFormat(uri: Uri): ModelFormat {
-        val name = runCatching {
-            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-                ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
-        }.getOrNull()?.lowercase().orEmpty()
+        val name = queryDisplayName(uri)?.lowercase(Locale.US).orEmpty()
         if (name.endsWith(ModelFormat.Gguf.extension)) return ModelFormat.Gguf
         if (name.endsWith(ModelFormat.LiteRtLm.extension)) return ModelFormat.LiteRtLm
         return if (readHeader(uri).startsWithGgufMagic()) ModelFormat.Gguf else ModelFormat.LiteRtLm
     }
 
+    private fun queryDisplayName(uri: Uri): String? = runCatching {
+        appContext.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+    }.getOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+
+    private fun cleanDisplayName(raw: String?, format: ModelFormat): String {
+        val cleaned = raw?.substringAfterLast('/')?.substringAfterLast('\\')?.trim().orEmpty()
+        return cleaned.ifBlank { "model${format.extension}" }.take(160)
+    }
+
     private fun readHeader(uri: Uri): ByteArray = runCatching {
-        context.contentResolver.openInputStream(uri)?.use { input ->
+        appContext.contentResolver.openInputStream(uri)?.use { input ->
             val header = ByteArray(4)
             var read = 0
             while (read < 4) {
@@ -73,7 +182,17 @@ class ModelStore(private val context: Context) {
         size >= 4 && this[0] == 'G'.code.toByte() && this[1] == 'G'.code.toByte() &&
             this[2] == 'U'.code.toByte() && this[3] == 'F'.code.toByte()
 
-    suspend fun importFrom(uri: Uri, format: ModelFormat, onProgress: (Float) -> Unit) = withContext(Dispatchers.IO) {
+    /**
+     * Copies [uri] into app storage and adds it to the model library. Adding a
+     * file with the same display name and format replaces that earlier entry
+     * (keeping its id so an active selection survives).
+     */
+    suspend fun importFrom(
+        uri: Uri,
+        format: ModelFormat,
+        preferredName: String? = null,
+        onProgress: (Float) -> Unit,
+    ): StoredModel = withContext(Dispatchers.IO) {
         val header = readHeader(uri)
         val isGgufFile = header.startsWithGgufMagic()
         if (format == ModelFormat.Gguf && !isGgufFile) {
@@ -83,9 +202,10 @@ class ModelStore(private val context: Context) {
             error("This is a GGUF model — choose the GGUF engine to import it")
         }
 
-        val resolver = context.contentResolver
+        val name = cleanDisplayName(preferredName ?: queryDisplayName(uri), format)
+        val resolver = appContext.contentResolver
         val total = resolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
-        val tmp = partFile(format)
+        val tmp = File(dir, "import-${System.nanoTime()}.part")
         try {
             var copied = 0L
             resolver.openInputStream(uri)!!.use { input ->
@@ -105,10 +225,45 @@ class ModelStore(private val context: Context) {
                     }
                 }
             }
+            coroutineContext.ensureActive()
             check(copied > 0) { "Selected file is empty" }
-            check(tmp.renameTo(fileFor(format))) { "Could not save model file" }
+            val size = tmp.length()
+            return@withContext synchronized(lock) {
+                val current = loadLocked()
+                val existing = current.firstOrNull {
+                    it.format == format && it.name.equals(name, ignoreCase = true)
+                }
+                val id = existing?.id ?: nextIdLocked(current)
+                val fileName = existing?.fileName ?: "$id${format.extension}"
+                val target = File(dir, fileName)
+                if (target.exists()) check(target.delete()) { "Could not replace model file" }
+                check(tmp.renameTo(target)) { "Could not save model file" }
+                val entry = StoredModel(
+                    id = id,
+                    name = name,
+                    format = format,
+                    fileName = fileName,
+                    sizeBytes = size,
+                    addedAt = System.currentTimeMillis(),
+                )
+                val updated = (current.filterNot { it.id == id } + entry).sortedByDescending { it.addedAt }
+                writeRegistry(updated)
+                cache = updated
+                entry
+            }
         } finally {
             if (tmp.exists()) tmp.delete()
+        }
+    }
+
+    companion object {
+        private const val PREFS_NAME = "agent_models"
+        private const val KEY_MODELS = "models"
+
+        fun humanSize(bytes: Long): String {
+            if (bytes <= 0L) return "No model installed"
+            val mb = bytes / (1024.0 * 1024.0)
+            return if (mb >= 1024) "%.2f GB".format(mb / 1024.0) else "%.0f MB".format(mb)
         }
     }
 }

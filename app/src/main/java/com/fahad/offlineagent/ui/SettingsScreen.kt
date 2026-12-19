@@ -6,6 +6,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,6 +35,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -53,8 +55,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.fahad.offlineagent.data.AppStats
 import com.fahad.offlineagent.data.DeviceStats
@@ -64,6 +68,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 
 @Composable
 fun SettingsScreen(
@@ -74,23 +79,24 @@ fun SettingsScreen(
     notice: String?,
     error: String?,
     onThemeChange: (ThemeMode) -> Unit,
-    onSave: (temperature: Float, topK: Int, topP: Float, prompt: String) -> Unit,
+    onSave: (temperature: Float, topK: Int, topP: Float, prompt: String, contextSize: Int) -> Unit,
     onRestorePrompt: () -> Unit,
     onClearHistory: () -> Unit,
     onImportModel: (Uri) -> Unit,
     onDownloadModel: (String, ModelFormat) -> Unit,
     onCancelModel: () -> Unit,
-    onDeleteModel: () -> Unit,
+    onDeleteModel: (String) -> Unit,
     onLoadModel: () -> Unit,
-    onSelectFormat: (ModelFormat) -> Unit,
+    onSelectModel: (String) -> Unit,
 ) {
     var temp by remember(settings) { mutableFloatStateOf(settings.temperature) }
     var topK by remember(settings) { mutableIntStateOf(settings.topK) }
     var topP by remember(settings) { mutableFloatStateOf(settings.topP) }
     var prompt by remember(settings) { mutableStateOf(settings.customPrompt ?: "") }
+    var contextSize by remember(settings) { mutableIntStateOf(settings.contextSize) }
 
     var confirmClear by remember { mutableStateOf(false) }
-    var confirmDelete by remember { mutableStateOf(false) }
+    var deleteTarget by remember { mutableStateOf<ModelItemUi?>(null) }
     var showDownload by remember { mutableStateOf(false) }
 
     val importPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -100,7 +106,8 @@ fun SettingsScreen(
     val dirty = temp != settings.temperature ||
         topK != settings.topK ||
         topP != settings.topP ||
-        prompt != (settings.customPrompt ?: "")
+        prompt != (settings.customPrompt ?: "") ||
+        contextSize != settings.contextSize
 
     Column(Modifier.fillMaxSize()) {
         Column(
@@ -151,9 +158,10 @@ fun SettingsScreen(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text(
-                            if (settings.modelBytes > 0) settings.modelInfo
-                            else "No ${settings.format.extension} model installed",
+                            if (settings.modelBytes > 0) settings.modelInfo else "No model installed",
                             style = MaterialTheme.typography.bodyMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                         Text(
                             when {
@@ -162,8 +170,8 @@ fun SettingsScreen(
                                 modelBusy == ModelBusy.Loading -> "Loading into memory…"
                                 modelLoaded -> "Loaded and ready · " +
                                     if (settings.format == ModelFormat.Gguf) "CPU" else "GPU/CPU"
-                                settings.modelBytes > 0 -> "Installed, not loaded"
-                                else -> "Add a ${settings.format.extension} file to start"
+                                settings.modelBytes > 0 -> "Selected, not loaded"
+                                else -> "Add a .litertlm or .gguf file to start"
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -171,24 +179,24 @@ fun SettingsScreen(
                     }
                 }
 
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    ModelFormat.entries.forEach { format ->
-                        val installed = settings.slots.firstOrNull { it.format == format }?.installed == true
-                        FilterChip(
-                            selected = settings.format == format,
-                            onClick = { onSelectFormat(format) },
-                            enabled = modelBusy == ModelBusy.Idle,
-                            label = { Text(if (installed) "${format.label} ✓" else format.label) },
-                            shape = RoundedCornerShape(10.dp),
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = MaterialTheme.colorScheme.primary,
-                                selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
-                            ),
-                        )
+                if (settings.models.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        settings.models.forEach { model ->
+                            ModelItemRow(
+                                model = model,
+                                canSelect = modelBusy == ModelBusy.Idle || modelBusy == ModelBusy.Loading,
+                                canDelete = modelBusy == ModelBusy.Idle,
+                                onSelect = { onSelectModel(model.id) },
+                                onDelete = { deleteTarget = model },
+                            )
+                        }
                     }
+                } else {
+                    Text(
+                        "No models added yet. Import a file or download one below.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
 
                 if (modelBusy != ModelBusy.Idle) {
@@ -238,7 +246,7 @@ fun SettingsScreen(
                     ) {
                         Icon(Icons.Outlined.FolderOpen, contentDescription = null, modifier = Modifier.size(17.dp))
                         Spacer(Modifier.size(6.dp))
-                        Text(if (settings.modelBytes > 0) "Replace" else "Import")
+                        Text("Import")
                     }
                     OutlinedButton(
                         onClick = { showDownload = true },
@@ -252,19 +260,8 @@ fun SettingsScreen(
                     }
                 }
 
-                if (settings.modelBytes > 0) {
-                    TextButton(
-                        onClick = { confirmDelete = true },
-                        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                    ) {
-                        Icon(Icons.Outlined.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.size(6.dp))
-                        Text("Delete model from device")
-                    }
-                }
-
                 Text(
-                    "Downloads need a direct .litertlm or .gguf link (Hugging Face → Files → copy link). Inference itself never uses the network.",
+                    "Added models stay on this phone so you can switch back anytime. Downloads need a direct .litertlm or .gguf link (Hugging Face → Files → copy link); inference itself never uses the network.",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -285,6 +282,29 @@ fun SettingsScreen(
                 }
                 SliderRow("Top-P", "%.2f".format(topP)) {
                     Slider(value = topP, onValueChange = { topP = it }, valueRange = 0.1f..1f)
+                }
+                if (settings.contextAdjustable && settings.contextMax > settings.contextMin) {
+                    val min = settings.contextMin
+                    val max = settings.contextMax
+                    val step = settings.contextStep.coerceAtLeast(1)
+                    SliderRow("Context size", "$contextSize tokens") {
+                        Slider(
+                            value = contextSize.toFloat(),
+                            onValueChange = { raw ->
+                                val rounded = raw.roundToInt()
+                                val snapped = min + ((rounded - min + step / 2) / step) * step
+                                contextSize = snapped.coerceIn(min, max)
+                            },
+                            valueRange = min.toFloat()..max.toFloat(),
+                        )
+                    }
+                    Text(
+                        "Up to $max tokens for ${settings.format.label}. A larger window remembers more of the chat but uses more RAM; applied when saved.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    SliderRow("Context size", "$contextSize tokens (fixed)") {}
                 }
             }
 
@@ -350,7 +370,7 @@ fun SettingsScreen(
         AnimatedVisibility(visible = dirty) {
             Surface(color = MaterialTheme.colorScheme.surfaceContainer, tonalElevation = 0.dp) {
                 Button(
-                    onClick = { onSave(temp, topK, topP, prompt) },
+                    onClick = { onSave(temp, topK, topP, prompt, contextSize) },
                     modifier = Modifier
                         .fillMaxWidth()
                         .navigationBarsPadding()
@@ -389,25 +409,79 @@ fun SettingsScreen(
         )
     }
 
-    if (confirmDelete) {
+    deleteTarget?.let { target ->
         AlertDialog(
-            onDismissRequest = { confirmDelete = false },
-            title = { Text("Delete the model?") },
+            onDismissRequest = { deleteTarget = null },
+            title = { Text("Delete model?") },
             text = {
                 Text(
-                    "The model file (${settings.modelInfo}) is removed from this phone. " +
-                        "Chats and notes are kept, but the assistant stops working until you add a model again."
+                    if (target.active) {
+                        "The model file ${target.name} (${target.sizeText}) is removed from this phone. " +
+                            "Chats and notes are kept, but the assistant stops working until another model is loaded or added."
+                    } else {
+                        "The model file ${target.name} (${target.sizeText}) is removed from this phone."
+                    }
                 )
             },
             confirmButton = {
                 TextButton(
-                    onClick = { confirmDelete = false; onDeleteModel() },
+                    onClick = { deleteTarget = null; onDeleteModel(target.id) },
                     colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
                 ) { Text("Delete") }
             },
-            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } },
+            dismissButton = { TextButton(onClick = { deleteTarget = null }) { Text("Cancel") } },
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
         )
+    }
+}
+
+@Composable
+private fun ModelItemRow(
+    model: ModelItemUi,
+    canSelect: Boolean,
+    canDelete: Boolean,
+    onSelect: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(
+                if (model.active) MaterialTheme.colorScheme.surfaceContainerHigh
+                else Color.Transparent
+            )
+            .clickable(enabled = canSelect && !model.active, onClick = onSelect)
+            .padding(start = 10.dp, end = 2.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                model.name,
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                "${model.format.label} · ${model.sizeText}" + if (model.active) " · Active" else "",
+                style = MaterialTheme.typography.labelSmall,
+                color = if (model.active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        IconButton(
+            onClick = onDelete,
+            enabled = canDelete,
+            modifier = Modifier.size(32.dp),
+        ) {
+            Icon(
+                Icons.Outlined.Delete,
+                contentDescription = "Delete ${model.name}",
+                modifier = Modifier.size(16.dp),
+                tint = MaterialTheme.colorScheme.error,
+            )
+        }
     }
 }
 

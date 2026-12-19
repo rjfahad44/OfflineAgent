@@ -2,8 +2,10 @@ package com.fahad.offlineagent.agent
 
 import android.os.ParcelFileDescriptor
 import com.fahad.offlineagent.data.ModelFormat
+import com.fahad.offlineagent.data.ModelLimits
 import com.fahad.offlineagent.data.ModelStore
 import com.fahad.offlineagent.data.SettingsStore
+import com.fahad.offlineagent.data.StoredModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -39,6 +41,7 @@ internal class GgufBackend(
     private val store: ModelStore,
     private val tools: AgentTools,
     private val settings: SettingsStore,
+    private val model: StoredModel,
 ) : ChatBackend {
     /** Serialises calls that use the native context pointer (completion/tokenize/release). */
     private val nativeMutex = Mutex()
@@ -51,6 +54,10 @@ internal class GgufBackend(
 
     @Volatile
     private var template: ChatTemplate = ChatTemplate(ChatStyle.ChatMl)
+
+    /** Context window negotiated with llama.cpp when the model was loaded. */
+    @Volatile
+    private var activeContext: Int = ModelLimits.DEFAULT_CONTEXT
 
     private val stopFlag = AtomicBoolean(false)
 
@@ -73,7 +80,7 @@ internal class GgufBackend(
     }
 
     override suspend fun load() = withContext(Dispatchers.IO) {
-        val file = store.fileFor(ModelFormat.Gguf)
+        val file = store.fileFor(model)
         check(file.exists() && file.length() > 0) { "No GGUF model is installed" }
 
         val pfd = try {
@@ -83,12 +90,15 @@ internal class GgufBackend(
         }
         val fd = pfd.detachFd()
 
+        val limits = ModelLimits.forFile(model.format, file)
+        val context = limits.clamp(settings.get().contextSize)
+
         val params = mapOf<String, Any>(
             "model" to file.absolutePath,
             "model_fd" to fd,
             "use_mmap" to false,
             "use_mlock" to false,
-            "n_ctx" to CONTEXT_SIZE,
+            "n_ctx" to context,
             "embedding" to false,
             "n_batch" to 512,
             "n_threads" to 0, // let the native side pick (2-4 threads)
@@ -111,6 +121,7 @@ internal class GgufBackend(
             error(if (reason.startsWith("Failed to initialize")) reason else "Could not load GGUF model: $reason")
         }
         // Native initContextWithFd duplicates and closes model_fd, so it owns it now.
+        activeContext = context
         template = ChatTemplate.detect(loaded.modelDetails)
         stopFlag.set(false)
         synchronized(historyLock) { history.clear() }
@@ -221,8 +232,10 @@ internal class GgufBackend(
         synchronized(historyLock) { history += msg }
     }
 
+    private fun maxNewTokens(): Int = minOf(MAX_NEW_TOKENS, maxOf(MIN_NEW_TOKENS, activeContext / 3))
+
     private suspend fun buildPromptWithinBudget(system: String, tmpl: ChatTemplate): String {
-        val budget = CONTEXT_SIZE - MAX_NEW_TOKENS - 64
+        val budget = activeContext - maxNewTokens() - 64
         while (true) {
             val snapshot = synchronized(historyLock) { history.toList() }
             val prompt = tmpl.render(system, snapshot)
@@ -259,7 +272,7 @@ internal class GgufBackend(
         val params = mapOf<String, Any>(
             "prompt" to prompt,
             "emit_partial_completion" to true,
-            "n_predict" to MAX_NEW_TOKENS,
+            "n_predict" to maxNewTokens(),
             "temperature" to s.temperature.toDouble(),
             "top_k" to s.topK,
             "top_p" to s.topP.toDouble(),
@@ -279,8 +292,8 @@ internal class GgufBackend(
     }
 
     companion object {
-        private const val CONTEXT_SIZE = 4096
         private const val MAX_NEW_TOKENS = 1024
+        private const val MIN_NEW_TOKENS = 128
         private const val MAX_TOOL_ROUNDS = 4
     }
 }

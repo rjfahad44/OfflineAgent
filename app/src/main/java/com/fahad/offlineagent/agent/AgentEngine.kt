@@ -2,6 +2,7 @@ package com.fahad.offlineagent.agent
 
 import android.content.Context
 import com.fahad.offlineagent.data.ModelFormat
+import com.fahad.offlineagent.data.StoredModel
 import com.fahad.offlineagent.data.ModelStore
 import com.fahad.offlineagent.data.SettingsStore
 import kotlinx.coroutines.flow.Flow
@@ -9,9 +10,9 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 /**
- * Process-wide model facade. Picks the backend from the active
- * [ModelFormat] preference (LiteRT-LM for `.litertlm`, llama.cpp for `.gguf`)
- * and keeps one loaded at a time.
+ * Process-wide model facade. Picks the backend for the active model's
+ * [com.fahad.offlineagent.data.StoredModel.format] (LiteRT-LM for `.litertlm`,
+ * llama.cpp for `.gguf`) and keeps one loaded at a time.
  */
 class AgentEngine(
     context: Context,
@@ -37,11 +38,15 @@ class AgentEngine(
     }
 
     private suspend fun buildLocked() {
-        val format = settings.get().modelFormat
-        check(store.isInstalled(format)) { "No ${format.label} model is installed" }
-        val b: ChatBackend = when (format) {
-            ModelFormat.LiteRtLm -> LiteRtBackend(appContext, store, tools, settings)
-            ModelFormat.Gguf -> GgufBackend(store, tools, settings)
+        val snap = settings.get()
+        val model = store.resolveActive(snap.activeModelId, snap.modelFormat)
+            ?: error("No model is installed")
+        if (snap.activeModelId != model.id || snap.modelFormat != model.format) {
+            settings.update(activeModelId = model.id, modelFormat = model.format)
+        }
+        val b: ChatBackend = when (model.format) {
+            ModelFormat.LiteRtLm -> LiteRtBackend(appContext, store, tools, settings, model)
+            ModelFormat.Gguf -> GgufBackend(store, tools, settings, model)
         }
         try {
             b.load()

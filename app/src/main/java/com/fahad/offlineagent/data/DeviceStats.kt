@@ -39,7 +39,7 @@ object DeviceStats {
             deviceRamTotalMb = memInfo.totalMem / (1024 * 1024),
             deviceRamAvailableMb = memInfo.availMem / (1024 * 1024),
             appDataMb = dirSize(File(context.applicationInfo.dataDir)) / (1024 * 1024),
-            modelMb = ModelFormat.entries.sumOf { store.modelSizeBytes(it) } / (1024 * 1024),
+            modelMb = store.list().sumOf { it.sizeBytes } / (1024 * 1024),
             deviceFreeMb = stat.availableBytes / (1024 * 1024),
         )
     }

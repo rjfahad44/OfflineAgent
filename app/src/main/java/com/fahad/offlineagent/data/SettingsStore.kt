@@ -31,6 +31,10 @@ class SettingsStore(context: Context) {
         val lastThreadId: Long = -1L,
         /** Which engine (LiteRT-LM or GGUF) the chat currently uses. */
         val modelFormat: ModelFormat = ModelFormat.LiteRtLm,
+        /** Id of the active entry in the model library; null picks the newest of [modelFormat]. */
+        val activeModelId: String? = null,
+        /** Context window (input + output tokens) requested when the model loads. */
+        val contextSize: Int = ModelLimits.DEFAULT_CONTEXT,
     ) {
         fun effectivePrompt(defaultPrompt: String): String =
             customPrompt?.takeIf { it.isNotBlank() } ?: defaultPrompt
@@ -45,6 +49,8 @@ class SettingsStore(context: Context) {
         modelFormat = runCatching {
             ModelFormat.valueOf(prefs.getString(KEY_FORMAT, ModelFormat.LiteRtLm.name) ?: ModelFormat.LiteRtLm.name)
         }.getOrDefault(ModelFormat.LiteRtLm),
+        activeModelId = prefs.getString(KEY_MODEL_ID, null)?.takeIf { it.isNotBlank() },
+        contextSize = prefs.getInt(KEY_CONTEXT, ModelLimits.DEFAULT_CONTEXT).coerceAtLeast(1),
     )
 
     fun update(
@@ -54,6 +60,8 @@ class SettingsStore(context: Context) {
         customPrompt: String? = null,
         lastThreadId: Long? = null,
         modelFormat: ModelFormat? = null,
+        activeModelId: String? = null,
+        contextSize: Int? = null,
     ) {
         prefs.edit().apply {
             temperature?.let { putFloat(KEY_TEMP, it) }
@@ -62,8 +70,14 @@ class SettingsStore(context: Context) {
             if (customPrompt !== null) putString(KEY_PROMPT, customPrompt.ifBlank { null })
             lastThreadId?.let { putLong(KEY_THREAD, it) }
             modelFormat?.let { putString(KEY_FORMAT, it.name) }
+            activeModelId?.let { putString(KEY_MODEL_ID, it) }
+            contextSize?.let { putInt(KEY_CONTEXT, it) }
             apply()
         }
+    }
+
+    fun clearActiveModel() {
+        prefs.edit().remove(KEY_MODEL_ID).apply()
     }
 
     fun clearPromptOverride() = prefs.edit().remove(KEY_PROMPT).apply()
@@ -85,5 +99,7 @@ class SettingsStore(context: Context) {
         private const val KEY_THREAD = "last_thread_id"
         private const val KEY_THEME = "theme_mode"
         private const val KEY_FORMAT = "model_format"
+        private const val KEY_MODEL_ID = "active_model_id"
+        private const val KEY_CONTEXT = "context_size"
     }
 }

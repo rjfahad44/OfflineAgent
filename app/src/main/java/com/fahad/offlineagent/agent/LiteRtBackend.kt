@@ -2,9 +2,12 @@ package com.fahad.offlineagent.agent
 
 import android.content.Context
 import com.fahad.offlineagent.data.ModelFormat
+import com.fahad.offlineagent.data.ModelLimits
 import com.fahad.offlineagent.data.ModelStore
 import com.fahad.offlineagent.data.SettingsStore
+import com.fahad.offlineagent.data.StoredModel
 import com.google.ai.edge.litertlm.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -22,14 +25,19 @@ internal class LiteRtBackend(
     private val store: ModelStore,
     private val tools: AgentTools,
     private val settings: SettingsStore,
+    private val model: StoredModel,
 ) : ChatBackend {
     private val appContext = context.applicationContext
     @Volatile private var engine: Engine? = null
     @Volatile private var conversation: Conversation? = null
 
     override suspend fun load() = withContext(Dispatchers.Default) {
-        val e = runCatching { createEngine(Backend.GPU()) }
-            .getOrElse { createEngine(Backend.CPU()) } // fallback if GPU unsupported
+        val e = try {
+            createEngine(Backend.GPU())
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            createEngine(Backend.CPU()) // fallback if GPU unsupported
+        }
         try {
             engine = e
             conversation = newConversation(e)
@@ -43,9 +51,13 @@ internal class LiteRtBackend(
     }
 
     private fun createEngine(backend: Backend): Engine {
+        val file = store.fileFor(model)
+        val limits = ModelLimits.forFile(model.format, file)
+        val maxTokens = if (limits.adjustable) limits.clamp(settings.get().contextSize) else null
         val config = EngineConfig(
-            modelPath = store.fileFor(ModelFormat.LiteRtLm).absolutePath,
+            modelPath = file.absolutePath,
             backend = backend,
+            maxNumTokens = maxTokens,
             cacheDir = appContext.cacheDir.path, // speeds up 2nd load
         )
         val e = Engine(config)
