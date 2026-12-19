@@ -1,0 +1,975 @@
+package com.fahad.offlineagent.ui
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.StickyNote2
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Apps
+import androidx.compose.material.icons.outlined.ArrowDownward
+import androidx.compose.material.icons.outlined.ArrowUpward
+import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.BatteryStd
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.Menu
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.StopCircle
+import androidx.compose.material.icons.outlined.Timer
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SmallFloatingActionButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberDrawerState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.fahad.offlineagent.data.ModelFormat
+import kotlinx.coroutines.launch
+
+private val Online = Color(0xFF3E9B6B)
+
+@Composable
+fun ChatScreen(vm: ChatViewModel = viewModel(factory = ChatViewModel.Factory)) {
+    val ui by vm.ui.collectAsStateWithLifecycle()
+    val drawerState = rememberDrawerState(DrawerValue.Closed)
+    val drawerScope = rememberCoroutineScope()
+
+    // Drawer open state lives in Compose, not the ViewModel: a swipe or a tap
+    // outside changes drawerState directly, and mirroring it in the ViewModel
+    // used to desync (menu tap looked like "already open" and did nothing).
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        drawerContent = {
+            HistoryDrawer(
+                threads = ui.threads,
+                activeId = ui.activeThreadId,
+                onOpen = { id ->
+                    vm.openThread(id)
+                    drawerScope.launch { drawerState.close() }
+                },
+                onDelete = vm::deleteThread,
+                onNewChat = {
+                    vm.newChat()
+                    drawerScope.launch { drawerState.close() }
+                },
+                onNotes = {
+                    vm.showNotes()
+                    drawerScope.launch { drawerState.close() }
+                },
+                onSettings = {
+                    vm.showSettings()
+                    drawerScope.launch { drawerState.close() }
+                },
+                onClose = { drawerScope.launch { drawerState.close() } },
+            )
+        },
+    ) {
+        Scaffold(
+            containerColor = MaterialTheme.colorScheme.background,
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
+            topBar = {
+                AppTopBar(
+                    ui = ui,
+                    onMenu = {
+                        drawerScope.launch {
+                            if (drawerState.isOpen) drawerState.close() else drawerState.open()
+                        }
+                    },
+                    vm = vm,
+                )
+            },
+        ) { padding ->
+            Box(Modifier.fillMaxSize().padding(padding)) {
+                when (ui.phase) {
+                    Phase.NeedsModel -> ModelSetup(ui, vm)
+                    Phase.Loading -> LoadingState()
+                    Phase.Error -> ErrorState(ui.error, vm::loadEngine, vm::selectOtherFormat)
+                    Phase.Ready -> when (ui.screen) {
+                        Screen.Chat -> ChatBody(ui, vm)
+                        Screen.Notes -> NotesScreen(ui.notes, vm::deleteNote)
+                        Screen.Settings -> ui.settings?.let { s ->
+                            SettingsScreen(
+                                settings = s,
+                                modelBusy = ui.modelBusy,
+                                modelProgress = ui.modelProgress,
+                                modelLoaded = ui.phase == Phase.Ready,
+                                notice = ui.notice,
+                                error = ui.error,
+                                onThemeChange = vm::setTheme,
+                                onSave = vm::saveSettings,
+                                onRestorePrompt = vm::restorePrompt,
+                                onClearHistory = vm::clearHistory,
+                                onImportModel = vm::importModel,
+                                onDownloadModel = vm::downloadModel,
+                                onCancelModel = vm::cancelModelTask,
+                                onDeleteModel = vm::deleteModel,
+                                onLoadModel = vm::loadEngine,
+                                onSelectFormat = vm::selectModelFormat,
+                            )
+                        } ?: LoadingState()
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- top bar ---
+
+@Composable
+private fun AppTopBar(ui: ChatUiState, onMenu: () -> Unit, vm: ChatViewModel) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.background)
+            .statusBarsPadding()
+    ) {
+        Row(
+            Modifier.fillMaxWidth().height(58.dp).padding(horizontal = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (ui.screen == Screen.Chat) {
+                IconButton(onClick = onMenu) {
+                    Icon(Icons.Outlined.Menu, contentDescription = "Chat history", modifier = Modifier.size(22.dp))
+                }
+                Column(Modifier.weight(1f).padding(start = 2.dp)) {
+                    Text(
+                        "Offline Agent",
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            Modifier
+                                .size(5.dp)
+                                .clip(CircleShape)
+                                .background(if (ui.phase == Phase.Ready) Online else MaterialTheme.colorScheme.outline)
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            when {
+                                ui.phase != Phase.Ready -> "Starting…"
+                                ui.settings?.format == ModelFormat.Gguf -> "GGUF · on-device"
+                                else -> "LiteRT-LM · on-device"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                IconButton(onClick = vm::newChat, enabled = ui.phase == Phase.Ready) {
+                    Icon(Icons.Outlined.Add, contentDescription = "New chat", modifier = Modifier.size(22.dp))
+                }
+            } else {
+                IconButton(onClick = vm::backToChat) {
+                    Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "Back", modifier = Modifier.size(22.dp))
+                }
+                Text(
+                    text = if (ui.screen == Screen.Notes) "Saved notes" else "Settings",
+                    style = MaterialTheme.typography.titleSmall,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+        HorizontalDivider(
+            thickness = 0.7.dp,
+            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.8f),
+        )
+    }
+}
+
+// ----------------------------------------------------------------- drawer ---
+
+@Composable
+private fun HistoryDrawer(
+    threads: List<ThreadUi>,
+    activeId: Long?,
+    onOpen: (Long) -> Unit,
+    onDelete: (Long) -> Unit,
+    onNewChat: () -> Unit,
+    onNotes: () -> Unit,
+    onSettings: () -> Unit,
+    onClose: () -> Unit,
+) {
+    var query by rememberSaveable { mutableStateOf("") }
+    val filtered = remember(threads, query) {
+        if (query.isBlank()) threads
+        else threads.filter { it.title.contains(query.trim(), ignoreCase = true) }
+    }
+    val grouped = remember(filtered) { filtered.groupBy { dayBucket(it.updatedAt) } }
+
+    ModalDrawerSheet(
+        modifier = Modifier.width(312.dp),
+        drawerContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        // Handle insets inside the content column instead: the default sheet
+        // insets plus our own padding pushed the footer under the nav bar.
+        windowInsets = WindowInsets(0, 0, 0, 0),
+    ) {
+        Column(Modifier.fillMaxSize().statusBarsPadding()) {
+            Row(
+                Modifier.fillMaxWidth().padding(start = 18.dp, end = 6.dp, top = 10.dp, bottom = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Chats", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                IconButton(onClick = onClose) {
+                    Icon(Icons.Outlined.Close, contentDescription = "Close", modifier = Modifier.size(20.dp))
+                }
+            }
+
+            Button(
+                onClick = { onNewChat(); onClose() },
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                ),
+            ) {
+                Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("New chat")
+            }
+
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                placeholder = { Text("Search chats", style = MaterialTheme.typography.bodyMedium) },
+                leadingIcon = {
+                    Icon(
+                        Icons.Outlined.Search,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                },
+                singleLine = true,
+                shape = RoundedCornerShape(12.dp),
+                textStyle = MaterialTheme.typography.bodyMedium,
+                colors = OutlinedTextFieldDefaults.colors(
+                    unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant,
+                    focusedBorderColor = MaterialTheme.colorScheme.outline,
+                    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+                    focusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+                ),
+            )
+
+            LazyColumn(
+                Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+            ) {
+                val order = listOf("Today", "Yesterday", "Previous 7 days", "Previous 30 days", "Older")
+                order.forEach { bucket ->
+                    val bucketThreads = grouped[bucket] ?: return@forEach
+                    item(key = "section-$bucket") {
+                        Text(
+                            bucket,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(start = 10.dp, top = 10.dp, bottom = 4.dp),
+                        )
+                    }
+                    items(bucketThreads, key = { it.id }) { thread ->
+                        ThreadRow(
+                            thread = thread,
+                            selected = thread.id == activeId,
+                            onOpen = { onOpen(thread.id) },
+                            onDelete = { onDelete(thread.id) },
+                        )
+                    }
+                }
+                if (filtered.isEmpty()) {
+                    item {
+                        Text(
+                            if (threads.isEmpty()) "No chats yet. Start one below." else "No chats match “$query”.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(16.dp),
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Column(
+                Modifier
+                    .padding(horizontal = 8.dp)
+                    .navigationBarsPadding()
+                    .padding(top = 8.dp, bottom = 12.dp)
+            ) {
+                DrawerAction(Icons.AutoMirrored.Outlined.StickyNote2, "Saved notes") { onNotes(); onClose() }
+                DrawerAction(Icons.Outlined.Settings, "Settings") { onSettings(); onClose() }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ThreadRow(thread: ThreadUi, selected: Boolean, onOpen: () -> Unit, onDelete: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (selected) MaterialTheme.colorScheme.surfaceContainerHigh else Color.Transparent)
+            .clickable(onClick = onOpen)
+            .padding(start = 10.dp, end = 2.dp, top = 7.dp, bottom = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                thread.title.ifBlank { "Untitled" },
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                formatRelative(thread.updatedAt),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        IconButton(onClick = onDelete, modifier = Modifier.size(30.dp)) {
+            Icon(
+                Icons.Outlined.Delete,
+                contentDescription = "Delete chat",
+                modifier = Modifier.size(15.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
+            )
+        }
+    }
+}
+
+@Composable
+private fun DrawerAction(icon: ImageVector, label: String, onClick: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.width(12.dp))
+        Text(label, style = MaterialTheme.typography.bodyMedium)
+    }
+}
+
+// -------------------------------------------------------------- chat body ---
+
+@Composable
+private fun ChatBody(ui: ChatUiState, vm: ChatViewModel) {
+    val readOnly = ui.activeThreadId != ui.modelThreadId
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    var draft by rememberSaveable { mutableStateOf("") }
+    val focus = remember { FocusRequester() }
+
+    val atBottom by remember {
+        derivedStateOf {
+            val info = listState.layoutInfo
+            if (info.totalItemsCount == 0) true
+            else {
+                val last = info.visibleItemsInfo.lastOrNull()
+                last != null && last.index >= info.totalItemsCount - 1 &&
+                    last.offset + last.size <= info.viewportEndOffset + 24
+            }
+        }
+    }
+
+    val tail = ui.messages.lastOrNull()?.text?.length ?: 0
+    LaunchedEffect(ui.messages.size, tail) {
+        if (ui.messages.isNotEmpty() && atBottom) {
+            listState.scrollToItem(ui.messages.lastIndex)
+        }
+    }
+
+    Column(Modifier.fillMaxSize()) {
+        Box(Modifier.weight(1f)) {
+            if (ui.messages.isEmpty()) {
+                EmptyState(
+                    modifier = Modifier.fillMaxSize(),
+                    onPick = { draft = it; focus.requestFocus() },
+                )
+            } else {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(20.dp),
+                ) {
+                    items(ui.messages, key = { it.id }, contentType = { it.role }) { MessageRow(it) }
+                }
+            }
+
+            if (ui.messages.size > 2 && !atBottom) {
+                SmallFloatingActionButton(
+                    onClick = { scope.launch { listState.animateScrollToItem(ui.messages.lastIndex) } },
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 10.dp),
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                    contentColor = MaterialTheme.colorScheme.onSurface,
+                    shape = CircleShape,
+                ) {
+                    Icon(Icons.Outlined.ArrowDownward, contentDescription = "Jump to latest", modifier = Modifier.size(18.dp))
+                }
+            }
+        }
+
+        if (readOnly) {
+            ReadOnlyBar(onNewChat = vm::newChat)
+        } else {
+            Composer(
+                value = draft,
+                onValueChange = { draft = it },
+                generating = ui.generating,
+                focus = focus,
+                onSend = { vm.send(it); draft = "" },
+                onStop = vm::stop,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ReadOnlyBar(onNewChat: () -> Unit) {
+    Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
+        Row(
+            Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                Icons.Outlined.Lock,
+                contentDescription = null,
+                modifier = Modifier.size(15.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                "Saved chat · start a new one to keep talking",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = onNewChat) { Text("New chat") }
+        }
+    }
+}
+
+// -------------------------------------------------------------- empty state --
+
+private data class Suggestion(
+    val icon: ImageVector,
+    val title: String,
+    val subtitle: String,
+    val prompt: String,
+)
+
+@Composable
+private fun EmptyState(modifier: Modifier, onPick: (String) -> Unit) {
+    val suggestions = remember {
+        listOf(
+            Suggestion(Icons.Outlined.Timer, "Set a timer", "“10 minutes for tea”", "Set a 10 minute timer for tea"),
+            Suggestion(Icons.Outlined.Edit, "Save a note", "“Call Ali at 9”", "Save a note: call Ali at 9 tomorrow"),
+            Suggestion(Icons.Outlined.BatteryStd, "Check my phone", "Battery and storage", "What's my battery and free storage?"),
+            Suggestion(Icons.Outlined.Apps, "Open an app", "Launch something", "Open WhatsApp"),
+        )
+    }
+
+    Column(
+        modifier = modifier.verticalScroll(rememberScrollState()).padding(horizontal = 20.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Spacer(Modifier.height(40.dp))
+        Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primary, modifier = Modifier.size(56.dp)) {
+            Box(contentAlignment = Alignment.Center) {
+                Text("✦", color = MaterialTheme.colorScheme.onPrimary, fontSize = 22.sp)
+            }
+        }
+        Spacer(Modifier.height(18.dp))
+        Text(
+            "How can I help you today?",
+            style = MaterialTheme.typography.headlineSmall,
+            textAlign = TextAlign.Center,
+        )
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "An assistant that runs entirely on this phone. Ask a question, or let it act — timers, notes, apps and device info.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+        )
+        Spacer(Modifier.height(26.dp))
+
+        suggestions.chunked(2).forEach { pair ->
+            Row(
+                Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                pair.forEach { s ->
+                    SuggestionCard(s, Modifier.weight(1f).fillMaxHeight()) { onPick(s.prompt) }
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+        }
+
+        Spacer(Modifier.height(10.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                Icons.Outlined.Lock,
+                contentDescription = null,
+                modifier = Modifier.size(11.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.width(5.dp))
+            Text(
+                "On-device model · no data leaves your phone",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Spacer(Modifier.height(24.dp))
+    }
+}
+
+@Composable
+private fun SuggestionCard(s: Suggestion, modifier: Modifier, onClick: () -> Unit) {
+    Surface(
+        modifier = modifier.clip(RoundedCornerShape(16.dp)).clickable(onClick = onClick),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Column(Modifier.padding(14.dp)) {
+            Icon(
+                s.icon,
+                contentDescription = null,
+                modifier = Modifier.size(19.dp),
+                tint = MaterialTheme.colorScheme.onSurface,
+            )
+            Spacer(Modifier.height(10.dp))
+            Text(s.title, style = MaterialTheme.typography.titleSmall)
+            Spacer(Modifier.height(2.dp))
+            Text(
+                s.subtitle,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+// ---------------------------------------------------------------- messages ---
+
+@Composable
+private fun MessageRow(msg: ChatMessage) {
+    if (msg.role == Role.User) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            Surface(
+                shape = RoundedCornerShape(20.dp, 20.dp, 6.dp, 20.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                modifier = Modifier.widthIn(max = 330.dp),
+            ) {
+                Text(
+                    msg.text,
+                    style = MaterialTheme.typography.bodyLarge,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                )
+            }
+        }
+    } else {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+            AssistantMark()
+            Spacer(Modifier.width(11.dp))
+            Column(Modifier.weight(1f)) {
+                if (msg.text.isBlank() && msg.streaming) {
+                    TypingDots()
+                } else {
+                    MarkdownText(msg.text)
+                }
+                if (!msg.streaming && msg.text.isNotBlank()) {
+                    MessageActions(msg.text)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AssistantMark() {
+    Surface(
+        shape = CircleShape,
+        color = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.size(24.dp),
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Text("✦", color = MaterialTheme.colorScheme.onPrimary, fontSize = 11.sp)
+        }
+    }
+}
+
+@Composable
+private fun MessageActions(text: String) {
+    val clipboard = LocalClipboardManager.current
+    var copied by remember(text) { mutableStateOf(false) }
+
+    Row(Modifier.padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+        IconButton(
+            onClick = { clipboard.setText(AnnotatedString(text)); copied = true },
+            modifier = Modifier.size(28.dp),
+        ) {
+            Icon(
+                if (copied) Icons.Outlined.Check else Icons.Outlined.ContentCopy,
+                contentDescription = if (copied) "Copied" else "Copy reply",
+                modifier = Modifier.size(14.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
+            )
+        }
+        if (copied) {
+            Text(
+                "Copied",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+private fun TypingDots() {
+    val transition = rememberInfiniteTransition(label = "typing")
+    Row(Modifier.height(24.dp), verticalAlignment = Alignment.CenterVertically) {
+        repeat(3) { i ->
+            val alpha by transition.animateFloat(
+                initialValue = 0.25f,
+                targetValue = 1f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 600, delayMillis = i * 170),
+                    repeatMode = RepeatMode.Reverse,
+                ),
+                label = "dot$i",
+            )
+            Box(
+                Modifier
+                    .padding(end = 5.dp)
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = alpha))
+            )
+        }
+    }
+}
+
+// ---------------------------------------------------------------- composer ---
+
+@Composable
+private fun Composer(
+    value: String,
+    onValueChange: (String) -> Unit,
+    generating: Boolean,
+    focus: FocusRequester,
+    onSend: (String) -> Unit,
+    onStop: () -> Unit,
+) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .imePadding()
+            .padding(horizontal = 12.dp)
+            .padding(top = 4.dp, bottom = 8.dp)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(26.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.Bottom,
+            ) {
+                BasicTextField(
+                    value = value,
+                    onValueChange = onValueChange,
+                    modifier = Modifier.weight(1f).padding(vertical = 8.dp).focusRequester(focus),
+                    textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
+                    cursorBrush = SolidColor(MaterialTheme.colorScheme.onSurface),
+                    maxLines = 6,
+                    decorationBox = { inner ->
+                        Box {
+                            if (value.isEmpty()) {
+                                Text(
+                                    "Message Offline Agent…",
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
+                                )
+                            }
+                            inner()
+                        }
+                    },
+                )
+                Spacer(Modifier.width(6.dp))
+                if (generating) {
+                    FilledIconButton(
+                        onClick = onStop,
+                        modifier = Modifier.size(36.dp),
+                        shape = CircleShape,
+                        colors = IconButtonDefaults.filledIconButtonColors(
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary,
+                        ),
+                    ) {
+                        Icon(Icons.Outlined.StopCircle, contentDescription = "Stop", modifier = Modifier.size(19.dp))
+                    }
+                } else {
+                    FilledIconButton(
+                        onClick = { onSend(value) },
+                        enabled = value.isNotBlank(),
+                        modifier = Modifier.size(36.dp),
+                        shape = CircleShape,
+                        colors = IconButtonDefaults.filledIconButtonColors(
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary,
+                            disabledContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                            disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        ),
+                    ) {
+                        Icon(Icons.Outlined.ArrowUpward, contentDescription = "Send", modifier = Modifier.size(19.dp))
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                Icons.Outlined.Lock,
+                contentDescription = null,
+                modifier = Modifier.size(10.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+            )
+            Spacer(Modifier.width(4.dp))
+            Text(
+                "On-device model · replies can be wrong",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+            )
+        }
+    }
+}
+
+// ------------------------------------------------------------ model states ---
+
+@Composable
+private fun Centered(content: @Composable ColumnScope.() -> Unit) = Column(
+    Modifier.fillMaxSize().padding(28.dp),
+    verticalArrangement = Arrangement.Center,
+    horizontalAlignment = Alignment.CenterHorizontally,
+    content = content,
+)
+
+@Composable
+private fun ModelSetup(ui: ChatUiState, vm: ChatViewModel) {
+    val progress = ui.modelProgress
+    val format = ui.settings?.format ?: ModelFormat.LiteRtLm
+    val otherInstalled = ui.settings?.slots?.firstOrNull { it.format != format && it.installed }
+    val importing = ui.modelBusy == ModelBusy.Importing
+
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let(vm::importModel)
+    }
+    Centered {
+        Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primary, modifier = Modifier.size(56.dp)) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    Icons.Outlined.AutoAwesome,
+                    contentDescription = null,
+                    modifier = Modifier.size(24.dp),
+                    tint = MaterialTheme.colorScheme.onPrimary,
+                )
+            }
+        }
+        Spacer(Modifier.height(20.dp))
+        Text("Add a model to begin", style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "Pick a .litertlm (for example Gemma) or .gguf file. It is copied into the app once, then every reply runs on this phone.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+        )
+        Spacer(Modifier.height(18.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ModelFormat.entries.forEach { f ->
+                val installed = ui.settings?.slots?.firstOrNull { it.format == f }?.installed == true
+                FilterChip(
+                    selected = format == f,
+                    onClick = { vm.selectModelFormat(f) },
+                    enabled = !importing && ui.modelBusy == ModelBusy.Idle,
+                    label = { Text(if (installed) "${f.label} ✓" else f.label) },
+                    shape = RoundedCornerShape(10.dp),
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = MaterialTheme.colorScheme.primary,
+                        selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                    ),
+                )
+            }
+        }
+        Spacer(Modifier.height(20.dp))
+        if (ui.error != null) {
+            Text(
+                ui.error,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+                textAlign = TextAlign.Center,
+            )
+            Spacer(Modifier.height(12.dp))
+        }
+        if (progress == null && !importing) {
+            Button(
+                onClick = { picker.launch(arrayOf("*/*")) },
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                ),
+            ) { Text("Choose model file") }
+        } else {
+            LinearProgressIndicator(
+                progress = { progress ?: 0f },
+                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(4.dp)),
+            )
+            Spacer(Modifier.height(10.dp))
+            Text(
+                "Copying model… ${((progress ?: 0f) * 100).toInt()}%",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        if (otherInstalled != null && progress == null && ui.modelBusy == ModelBusy.Idle) {
+            Spacer(Modifier.height(8.dp))
+            TextButton(onClick = { vm.selectModelFormat(otherInstalled.format) }) {
+                Text("Use installed ${otherInstalled.format.label} model")
+            }
+        }
+        Spacer(Modifier.height(14.dp))
+        Text(
+            "You can switch engines or replace it later from Settings.",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+        )
+    }
+}
+
+@Composable
+private fun LoadingState() = Centered {
+    CircularProgressIndicator(strokeWidth = 2.5.dp, modifier = Modifier.size(28.dp))
+    Spacer(Modifier.height(16.dp))
+    Text("Loading model…", style = MaterialTheme.typography.titleSmall)
+    Spacer(Modifier.height(4.dp))
+    Text(
+        "First start can take a few seconds.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
+@Composable
+private fun ErrorState(message: String?, onRetry: () -> Unit, onChooseAnother: () -> Unit) = Centered {
+    Text("Couldn't start", style = MaterialTheme.typography.titleMedium)
+    Spacer(Modifier.height(8.dp))
+    Text(
+        message ?: "Something went wrong while loading the model.",
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        textAlign = TextAlign.Center,
+    )
+    Spacer(Modifier.height(18.dp))
+    Button(onClick = onRetry, shape = RoundedCornerShape(14.dp)) { Text("Retry") }
+    Spacer(Modifier.height(4.dp))
+    TextButton(onClick = onChooseAnother) { Text("Choose another model") }
+}

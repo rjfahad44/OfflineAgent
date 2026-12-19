@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Four-point spark: the assistant mark, centred in the 72dp safe zone. -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,29 L58.6,49.4 L79,54 L58.6,58.6 L54,79 L49.4,58.6 L29,54 L49.4,49.4 Z" />
+    <path
+        android:fillColor="#B3FFFFFF"
+        android:pathData="M73.5,27.5 L75.2,34.3 L82,36 L75.2,37.7 L73.5,44.5 L71.8,37.7 L65,36 L71.8,34.3 Z" />
+</vector>
