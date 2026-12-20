@@ -22,3 +22,8 @@ local.properties
 .DS_Store
 Thumbs.db
 build-log-*.txt
+/.idea/AndroidProjectSystem.xml
+/app/release/app-release.apk
+/app/release/mapping.txt
+/app/release/output-metadata.json
+/.idea/runConfigurations.xml
