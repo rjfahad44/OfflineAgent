@@ -43,6 +43,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -60,6 +61,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.fahad.offlineagent.agent.ModelCapabilities
 import com.fahad.offlineagent.data.AppStats
 import com.fahad.offlineagent.data.DeviceStats
 import com.fahad.offlineagent.data.ModelFormat
@@ -73,12 +75,15 @@ import kotlin.math.roundToInt
 @Composable
 fun SettingsScreen(
     settings: SettingsUi,
+    capabilities: ModelCapabilities,
+    voiceAvailable: Boolean,
     modelBusy: ModelBusy,
     modelProgress: Float?,
     modelLoaded: Boolean,
     notice: String?,
     error: String?,
     onThemeChange: (ThemeMode) -> Unit,
+    onSpeakRepliesChange: (Boolean) -> Unit,
     onSave: (temperature: Float, topK: Int, topP: Float, prompt: String, contextSize: Int) -> Unit,
     onRestorePrompt: () -> Unit,
     onClearHistory: () -> Unit,
@@ -88,6 +93,8 @@ fun SettingsScreen(
     onDeleteModel: (String) -> Unit,
     onLoadModel: () -> Unit,
     onSelectModel: (String) -> Unit,
+    onAttachMmproj: (Uri) -> Unit,
+    onRemoveMmproj: () -> Unit,
 ) {
     var temp by remember(settings) { mutableFloatStateOf(settings.temperature) }
     var topK by remember(settings) { mutableIntStateOf(settings.topK) }
@@ -101,6 +108,9 @@ fun SettingsScreen(
 
     val importPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let(onImportModel)
+    }
+    val mmprojPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let(onAttachMmproj)
     }
 
     val dirty = temp != settings.temperature ||
@@ -176,6 +186,69 @@ fun SettingsScreen(
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                    }
+                }
+
+                if (settings.modelBytes > 0) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "Input capabilities",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                capabilities.label,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                        Text(
+                            capabilities.detail,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+
+                if (settings.format == ModelFormat.Gguf && settings.modelBytes > 0) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    ) {
+                        Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                "Vision projector (mmproj)",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            Text(
+                                if (settings.mmprojName != null) {
+                                    "Attached: ${settings.mmprojName}. Image input is enabled for this GGUF model."
+                                } else {
+                                    "Not attached. Attach the mmproj file from the same model repository to enable image input."
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    onClick = { mmprojPicker.launch(arrayOf("*/*")) },
+                                    shape = RoundedCornerShape(10.dp),
+                                    enabled = modelBusy == ModelBusy.Idle,
+                                ) {
+                                    Text(if (settings.mmprojName == null) "Attach mmproj" else "Replace mmproj")
+                                }
+                                if (settings.mmprojName != null) {
+                                    TextButton(
+                                        onClick = onRemoveMmproj,
+                                        enabled = modelBusy == ModelBusy.Idle,
+                                        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                                    ) { Text("Remove") }
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -340,6 +413,35 @@ fun SettingsScreen(
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                     TextButton(onClick = { onRestorePrompt(); prompt = "" }) { Text("Restore default") }
                 }
+            }
+
+            // ---- Voice ---------------------------------------------------
+            Section("Voice") {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Read replies aloud", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "Uses the phone's on-device text-to-speech engine.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = settings.speakReplies,
+                        onCheckedChange = onSpeakRepliesChange,
+                    )
+                }
+                Text(
+                    if (voiceAvailable) {
+                        "Voice input: tap the microphone in the chat box to dictate with the phone's speech recognizer. " +
+                            "Works with any text model."
+                    } else {
+                        "Voice input: no speech recognizer is installed on this device. " +
+                            "Install one from the system settings to dictate."
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
 
             // ---- Performance --------------------------------------------

@@ -1,6 +1,11 @@
 package com.fahad.offlineagent.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -8,6 +13,7 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.animateScrollBy
@@ -60,6 +66,8 @@ import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Menu
+import androidx.compose.material.icons.outlined.Mic
+import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.StopCircle
@@ -94,6 +102,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -107,18 +116,24 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.fahad.offlineagent.data.ModelFormat
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
 
 private val Online = Color(0xFF3E9B6B)
@@ -186,12 +201,15 @@ fun ChatScreen(vm: ChatViewModel = viewModel(factory = ChatViewModel.Factory)) {
                         Screen.Settings -> ui.settings?.let { s ->
                             SettingsScreen(
                                 settings = s,
+                                capabilities = ui.capabilities,
+                                voiceAvailable = ui.voiceAvailable,
                                 modelBusy = ui.modelBusy,
                                 modelProgress = ui.modelProgress,
                                 modelLoaded = ui.phase == Phase.Ready,
                                 notice = ui.notice,
                                 error = ui.error,
                                 onThemeChange = vm::setTheme,
+                                onSpeakRepliesChange = vm::setSpeakReplies,
                                 onSave = vm::saveSettings,
                                 onRestorePrompt = vm::restorePrompt,
                                 onClearHistory = vm::clearHistory,
@@ -201,6 +219,8 @@ fun ChatScreen(vm: ChatViewModel = viewModel(factory = ChatViewModel.Factory)) {
                                 onDeleteModel = vm::deleteModel,
                                 onLoadModel = vm::loadEngine,
                                 onSelectModel = vm::selectModel,
+                                onAttachMmproj = vm::importMmproj,
+                                onRemoveMmproj = vm::removeMmproj,
                             )
                         } ?: LoadingState()
                     }
@@ -577,6 +597,15 @@ private fun ChatBody(ui: ChatUiState, vm: ChatViewModel) {
     val focus = remember { FocusRequester() }
     val interactive = ui.phase == Phase.Ready
 
+    // Dictated voice text lands in the draft once and is consumed.
+    LaunchedEffect(ui.dictationText) {
+        ui.dictationText?.let { spoken ->
+            draft = if (draft.isBlank()) spoken else draft.trimEnd() + " " + spoken
+            vm.consumeDictation()
+            focus.requestFocus()
+        }
+    }
+
     // Auto-follow ("stick to the bottom") while messages arrive or the reply
     // streams, but yield as soon as the user scrolls up to read older text.
     val userGesture = remember { AtomicBoolean(false) }
@@ -698,6 +727,14 @@ private fun ChatBody(ui: ChatUiState, vm: ChatViewModel) {
                 enabled = interactive,
                 generating = ui.generating,
                 focus = focus,
+                vision = ui.capabilities.vision,
+                pendingImage = ui.pendingImage,
+                voiceAvailable = ui.voiceAvailable,
+                listening = ui.listening,
+                onAttachImage = vm::attachImage,
+                onClearImage = vm::clearPendingImage,
+                onVoice = vm::startDictation,
+                onVoiceDenied = { vm.postNotice("Microphone permission is needed for voice input") },
                 onSend = {
                     draft = ""
                     userGesture.set(false)
@@ -891,11 +928,25 @@ private fun MessageRow(msg: ChatMessage) {
                 color = MaterialTheme.colorScheme.surfaceContainerHighest,
                 modifier = Modifier.widthIn(max = 330.dp),
             ) {
-                Text(
-                    msg.text,
-                    style = MaterialTheme.typography.bodyLarge,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                )
+                Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                    if (msg.imagePath != null) {
+                        LocalImage(
+                            path = msg.imagePath,
+                            modifier = Modifier
+                                .width(190.dp)
+                                .height(142.dp)
+                                .clip(RoundedCornerShape(14.dp)),
+                        )
+                        if (msg.text.isNotBlank()) Spacer(Modifier.height(8.dp))
+                    }
+                    if (msg.text.isNotBlank()) {
+                        Text(
+                            msg.text,
+                            style = MaterialTheme.typography.bodyLarge,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                        )
+                    }
+                }
             }
         }
     } else {
@@ -915,6 +966,37 @@ private fun MessageRow(msg: ChatMessage) {
         }
     }
 }
+
+/** Draws an image file stored in app-private storage (downsampled off the main thread). */
+@Composable
+private fun LocalImage(path: String, modifier: Modifier = Modifier) {
+    val bitmap by produceState<android.graphics.Bitmap?>(initialValue = null, path) {
+        value = withContext(Dispatchers.IO) { decodeScaledBitmap(path, 720) }
+    }
+    val bmp = bitmap
+    if (bmp != null) {
+        Image(
+            bitmap = bmp.asImageBitmap(),
+            contentDescription = "Attached image",
+            contentScale = ContentScale.Crop,
+            modifier = modifier,
+        )
+    } else {
+        Box(modifier.background(MaterialTheme.colorScheme.surfaceContainerHighest))
+    }
+}
+
+private fun decodeScaledBitmap(path: String, maxDim: Int): android.graphics.Bitmap? = runCatching {
+    val file = java.io.File(path)
+    if (!file.exists() || file.length() <= 0L) return@runCatching null
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(path, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+    var sample = 1
+    while (bounds.outWidth / sample > maxDim * 2 || bounds.outHeight / sample > maxDim * 2) sample *= 2
+    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+    BitmapFactory.decodeFile(path, opts)
+}.getOrNull()
 
 @Composable
 private fun AssistantMark() {
@@ -990,9 +1072,25 @@ private fun Composer(
     enabled: Boolean,
     generating: Boolean,
     focus: FocusRequester,
+    vision: Boolean,
+    pendingImage: String?,
+    voiceAvailable: Boolean,
+    listening: Boolean,
+    onAttachImage: (Uri) -> Unit,
+    onClearImage: () -> Unit,
+    onVoice: () -> Unit,
+    onVoiceDenied: () -> Unit,
     onSend: (String) -> Unit,
     onStop: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        uri?.let(onAttachImage)
+    }
+    val audioPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) onVoice() else onVoiceDenied()
+    }
+
     Column(
         Modifier
             .fillMaxWidth()
@@ -1001,15 +1099,95 @@ private fun Composer(
             .padding(horizontal = 12.dp)
             .padding(top = 4.dp, bottom = 8.dp)
     ) {
+        if (pendingImage != null) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            ) {
+                Row(
+                    Modifier.padding(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    LocalImage(
+                        path = pendingImage,
+                        modifier = Modifier.size(52.dp).clip(RoundedCornerShape(12.dp)),
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        "Image attached",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    IconButton(onClick = onClearImage, modifier = Modifier.size(32.dp)) {
+                        Icon(
+                            Icons.Outlined.Close,
+                            contentDescription = "Remove attached image",
+                            modifier = Modifier.size(17.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+        }
         Surface(
             shape = RoundedCornerShape(26.dp),
             color = MaterialTheme.colorScheme.surfaceContainerLow,
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         ) {
             Row(
-                Modifier.fillMaxWidth().padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                Modifier.fillMaxWidth().padding(start = if (vision || voiceAvailable) 6.dp else 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.Bottom,
             ) {
+                if (vision) {
+                    IconButton(
+                        onClick = {
+                            imagePicker.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        },
+                        enabled = enabled && !generating,
+                        modifier = Modifier.size(36.dp),
+                    ) {
+                        Icon(
+                            Icons.Outlined.PhotoLibrary,
+                            contentDescription = "Attach image",
+                            modifier = Modifier.size(19.dp),
+                            tint = if (enabled && !generating) MaterialTheme.colorScheme.onSurfaceVariant
+                            else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
+                        )
+                    }
+                }
+                if (voiceAvailable) {
+                    IconButton(
+                        onClick = {
+                            if (listening) {
+                                onVoice()
+                            } else {
+                                val granted = ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.RECORD_AUDIO,
+                                ) == PackageManager.PERMISSION_GRANTED
+                                if (granted) onVoice() else audioPermission.launch(Manifest.permission.RECORD_AUDIO)
+                            }
+                        },
+                        enabled = enabled && !generating,
+                        modifier = Modifier.size(36.dp),
+                    ) {
+                        Icon(
+                            if (listening) Icons.Outlined.StopCircle else Icons.Outlined.Mic,
+                            contentDescription = if (listening) "Stop voice input" else "Voice input",
+                            modifier = Modifier.size(19.dp),
+                            tint = when {
+                                listening -> MaterialTheme.colorScheme.error
+                                enabled && !generating -> MaterialTheme.colorScheme.onSurfaceVariant
+                                else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                            },
+                        )
+                    }
+                }
                 BasicTextField(
                     value = value,
                     onValueChange = onValueChange,
@@ -1022,7 +1200,11 @@ private fun Composer(
                         Box {
                             if (value.isEmpty()) {
                                 Text(
-                                    if (enabled) "Message Offline Agent…" else "Loading model…",
+                                    when {
+                                        !enabled -> "Loading model…"
+                                        pendingImage != null -> "Ask about this image…"
+                                        else -> "Message Offline Agent…"
+                                    },
                                     style = MaterialTheme.typography.bodyLarge,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
                                 )
@@ -1047,7 +1229,7 @@ private fun Composer(
                 } else {
                     FilledIconButton(
                         onClick = { onSend(value) },
-                        enabled = enabled && value.isNotBlank(),
+                        enabled = enabled && (value.isNotBlank() || pendingImage != null),
                         modifier = Modifier.size(36.dp),
                         shape = CircleShape,
                         colors = IconButtonDefaults.filledIconButtonColors(

@@ -24,25 +24,52 @@ import java.time.format.DateTimeFormatter
  *
  * These run on LiteRT-LM's own background thread, so blocking Android calls and
  * the blocking Room DAO are fine here — never touch the UI from these methods.
+ *
+ * Every tool is gated by [ToolIntent]: the model may only perform an action the
+ * user actually asked for in the current turn. LiteRT-LM calls tools
+ * automatically, so this guard is the only thing standing between a chatty model
+ * and an unwanted alarm.
  */
 class AgentTools(
     private val context: Context,
     private val notes: NoteDao,
 ) : ToolSet {
 
+    /** The user message the model is currently answering. Set by [AgentEngine]. */
+    @Volatile
+    private var activeRequest: String = ""
+
+    fun beginRequest(text: String) {
+        activeRequest = text
+    }
+
+    private fun blocked(tool: String): Map<String, Any>? =
+        if (ToolIntent.allows(tool, activeRequest)) {
+            null
+        } else {
+            mapOf(
+                "error" to "The user did not ask for '$tool'. Answer the message directly in plain text " +
+                    "without calling any tool.",
+            )
+        }
+
     // ---- Time & reminders -------------------------------------------------
 
     @Tool(description = "Get the current local date and time")
-    fun getCurrentTime(): Map<String, Any> = mapOf(
-        "datetime" to ZonedDateTime.now().format(DateTimeFormatter.ISO_OFFSET_DATE_TIME),
-        "timezone" to ZoneId.systemDefault().id,
-    )
+    fun getCurrentTime(): Map<String, Any> {
+        blocked("getCurrentTime")?.let { return it }
+        return mapOf(
+            "datetime" to ZonedDateTime.now().format(DateTimeFormatter.ISO_OFFSET_DATE_TIME),
+            "timezone" to ZoneId.systemDefault().id,
+        )
+    }
 
     @Tool(description = "Start a countdown timer on the phone")
     fun setTimer(
         @ToolParam(description = "Duration in seconds, between 1 and 86400") seconds: Int,
         @ToolParam(description = "Short label for the timer. Default: Timer") label: String = "Timer",
     ): Map<String, Any> {
+        blocked("setTimer")?.let { return it }
         if (seconds !in 1..86_400) return mapOf("error" to "seconds must be 1..86400")
         val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
             putExtra(AlarmClock.EXTRA_LENGTH, seconds)
@@ -60,6 +87,7 @@ class AgentTools(
         @ToolParam(description = "Minute, 0..59") minute: Int,
         @ToolParam(description = "Short label shown on the alarm") label: String = "Alarm",
     ): Map<String, Any> {
+        blocked("setAlarm")?.let { return it }
         if (hour !in 0..23) return mapOf("error" to "hour must be 0..23")
         if (minute !in 0..59) return mapOf("error" to "minute must be 0..59")
         val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
@@ -82,6 +110,7 @@ class AgentTools(
     fun saveNote(
         @ToolParam(description = "The note text to save") text: String,
     ): Map<String, Any> {
+        blocked("saveNote")?.let { return it }
         val clean = text.trim().take(500)
         if (clean.isEmpty()) return mapOf("error" to "Empty note")
         notes.insert(NoteEntity(text = clean, createdAt = System.currentTimeMillis()))
@@ -92,6 +121,7 @@ class AgentTools(
     fun searchNotes(
         @ToolParam(description = "A single keyword to look for") query: String,
     ): Map<String, Any> {
+        blocked("searchNotes")?.let { return it }
         val found = notes.search(query.trim().take(60)).map { it.text.take(200) }
         return mapOf("count" to found.size, "notes" to found)
     }
@@ -101,12 +131,16 @@ class AgentTools(
     @Tool(description = "Add up a list of numbers")
     fun sum(
         @ToolParam(description = "The numbers to add") numbers: List<Double>,
-    ): Double = numbers.take(1000).sum()
+    ): Map<String, Any> {
+        blocked("sum")?.let { return it }
+        return mapOf("result" to numbers.take(1000).sum())
+    }
 
     // ---- Device actions & status -----------------------------------------
 
     @Tool(description = "List the user's launchable installed apps as 'label (package)' strings")
     fun listApps(): Map<String, Any> {
+        blocked("listApps")?.let { return it }
         val pm = context.packageManager
         val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val apps = pm.queryIntentActivities(intent, 0)
@@ -120,6 +154,7 @@ class AgentTools(
     fun openApp(
         @ToolParam(description = "Package name of the app to launch") packageName: String,
     ): Map<String, Any> {
+        blocked("openApp")?.let { return it }
         val pkg = packageName.trim()
         if (pkg.isEmpty()) return mapOf("error" to "Empty package name")
         val intent = context.packageManager.getLaunchIntentForPackage(pkg)
@@ -133,6 +168,7 @@ class AgentTools(
 
     @Tool(description = "Read the phone battery level in percent and whether it is charging")
     fun getBatteryStatus(): Map<String, Any> {
+        blocked("getBatteryStatus")?.let { return it }
         val bm = context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
         val percent = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
         return mapOf(
@@ -143,6 +179,7 @@ class AgentTools(
 
     @Tool(description = "Read internal storage free and total size in megabytes")
     fun getStorageInfo(): Map<String, Any> {
+        blocked("getStorageInfo")?.let { return it }
         val stat = StatFs(Environment.getDataDirectory().path)
         val availMb = (stat.availableBytes / (1024.0 * 1024.0)).toLong()
         val totalMb = (stat.totalBytes / (1024.0 * 1024.0)).toLong()
@@ -153,6 +190,7 @@ class AgentTools(
     fun copyText(
         @ToolParam(description = "Text to place on the clipboard") text: String,
     ): Map<String, Any> {
+        blocked("copyText")?.let { return it }
         val clean = text.trim()
         if (clean.isEmpty()) return mapOf("error" to "Nothing to copy")
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager

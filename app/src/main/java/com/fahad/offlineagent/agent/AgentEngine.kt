@@ -26,6 +26,9 @@ class AgentEngine(
 
     val isLoaded: Boolean get() = backend != null
 
+    /** Capabilities of the model that is currently loaded. */
+    val capabilities: ModelCapabilities get() = backend?.capabilities ?: ModelCapabilities.TextOnly
+
     /** Heavy (can take ~10 s). Safe to call repeatedly. */
     suspend fun initialize() = lock.withLock {
         if (backend == null) buildLocked()
@@ -68,10 +71,16 @@ class AgentEngine(
         backend?.applySettings()
     }
 
-    /** Streams the reply. Cancel the collector to stop generation. */
-    fun stream(prompt: String): Flow<String> {
+    /**
+     * Streams the reply. Cancelling the collector stops generation.
+     *
+     * The user's message is recorded on [AgentTools] first so any tool the model
+     * decides to call is validated against what the user actually asked for.
+     */
+    fun stream(request: ChatRequest): Flow<String> {
         val b = checkNotNull(backend) { "Engine not initialized" }
-        return b.stream(prompt)
+        tools.beginRequest(request.text)
+        return b.stream(request)
     }
 
     /** Fresh chat: drops the model-side history and rebuilds with current settings. */

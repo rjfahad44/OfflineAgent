@@ -30,6 +30,8 @@ data class MessageEntity(
     val role: String, // "user" | "agent"
     val text: String,
     val createdAt: Long,
+    /** Optional image the user attached to this message (absolute file path). */
+    val imagePath: String? = null,
 )
 
 @Dao

@@ -20,6 +20,8 @@ data class StoredModel(
     val fileName: String,
     val sizeBytes: Long,
     val addedAt: Long,
+    /** GGUF only: optional multimodal projector (mmproj) that enables image input. */
+    val mmprojFileName: String? = null,
 )
 
 /**
@@ -41,6 +43,13 @@ class ModelStore(private val context: Context) {
     private var cache: List<StoredModel>? = null
 
     fun fileFor(model: StoredModel): File = File(dir, model.fileName)
+
+    /** The vision projector attached to [model], if any and still present. */
+    fun mmprojFileFor(model: StoredModel): File? {
+        val name = model.mmprojFileName?.takeIf { it.isNotBlank() } ?: return null
+        val file = File(dir, name)
+        return file.takeIf { it.exists() && it.length() > 0 }
+    }
 
     /** All added models, newest first. Entries whose file is gone are dropped. */
     fun list(): List<StoredModel> = synchronized(lock) { loadLocked() }
@@ -105,6 +114,7 @@ class ModelStore(private val context: Context) {
                 fileName = fileName,
                 sizeBytes = o.optLong("sizeBytes", 0L).coerceAtLeast(0L),
                 addedAt = o.optLong("addedAt", 0L),
+                mmprojFileName = o.optString("mmprojFileName").takeIf { it.isNotBlank() },
             )
         }
         return out
@@ -121,6 +131,7 @@ class ModelStore(private val context: Context) {
                     .put("fileName", m.fileName)
                     .put("sizeBytes", m.sizeBytes)
                     .put("addedAt", m.addedAt)
+                    .put("mmprojFileName", m.mmprojFileName ?: JSONObject.NULL)
             )
         }
         prefs.edit().putString(KEY_MODELS, array.toString()).apply()
@@ -141,6 +152,10 @@ class ModelStore(private val context: Context) {
             val entry = current.firstOrNull { it.id == model.id } ?: return
             val file = fileFor(entry)
             if (file.exists()) file.delete()
+            entry.mmprojFileName?.let { name ->
+                val projector = File(dir, name)
+                if (projector.exists()) projector.delete()
+            }
             val updated = current.filterNot { it.id == entry.id }
             writeRegistry(updated)
             cache = updated
@@ -253,6 +268,54 @@ class ModelStore(private val context: Context) {
             }
         } finally {
             if (tmp.exists()) tmp.delete()
+        }
+    }
+
+    /**
+     * Attaches a multimodal projector (mmproj) to a GGUF model. This is what
+     * enables image input for llama.cpp; the projector must come from the same
+     * repository as the model.
+     */
+    suspend fun attachMmproj(modelId: String, uri: Uri): StoredModel = withContext(Dispatchers.IO) {
+        synchronized(lock) {
+            val current = loadLocked()
+            val entry = current.firstOrNull { it.id == modelId } ?: error("Model not found")
+            val target = File(dir, "${entry.id}.mmproj")
+            val tmp = File(dir, "mmproj-${System.nanoTime()}.part")
+            try {
+                val input = appContext.contentResolver.openInputStream(uri)
+                    ?: error("Could not open the projector file")
+                input.use { source ->
+                    tmp.outputStream().use { out -> source.copyTo(out, 1 shl 20) }
+                }
+                check(tmp.length() > 0L) { "The projector file is empty" }
+                if (target.exists()) check(target.delete()) { "Could not replace the projector" }
+                check(tmp.renameTo(target)) { "Could not save the projector" }
+                val updated = entry.copy(mmprojFileName = target.name)
+                val list = current.map { if (it.id == entry.id) updated else it }
+                writeRegistry(list)
+                cache = list
+                updated
+            } finally {
+                if (tmp.exists()) tmp.delete()
+            }
+        }
+    }
+
+    /** Removes the projector from a model (image input is disabled again). */
+    suspend fun detachMmproj(modelId: String): StoredModel = withContext(Dispatchers.IO) {
+        synchronized(lock) {
+            val current = loadLocked()
+            val entry = current.firstOrNull { it.id == modelId } ?: error("Model not found")
+            entry.mmprojFileName?.let { name ->
+                val file = File(dir, name)
+                if (file.exists()) file.delete()
+            }
+            val updated = entry.copy(mmprojFileName = null)
+            val list = current.map { if (it.id == entry.id) updated else it }
+            writeRegistry(list)
+            cache = list
+            updated
         }
     }
 

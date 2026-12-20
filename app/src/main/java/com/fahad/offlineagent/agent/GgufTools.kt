@@ -11,6 +11,11 @@ internal data class ToolCall(val name: String, val args: JSONObject)
  * tool list is described in the system prompt and the model answers with a
  * small JSON object. [GgufToolbox] executes that call against the same
  * [AgentTools] methods LiteRT-LM exposes via `@Tool`.
+ *
+ * Only tools the user actually asked for are described to the model
+ * ([promptSection]), and [execute] refuses anything outside that set. A model
+ * that hallucinates a tool call during normal conversation therefore cannot
+ * change anything on the phone.
  */
 internal class GgufToolbox(private val tools: AgentTools) {
 
@@ -101,31 +106,48 @@ internal class GgufToolbox(private val tools: AgentTools) {
 
     private val byName: Map<String, ToolSpec> = specs.associateBy { it.name }
 
-    fun promptSection(): String = buildString {
-        appendLine("TOOL USE")
-        appendLine("To use a phone tool, reply with ONLY one JSON object and nothing else, in this exact shape:")
-        appendLine("""{"tool":"<name>","args":{...}}""")
-        appendLine("Do not wrap the JSON in markdown. After you send it you will receive a message starting with TOOL RESULT; use that result to answer the user, or call another tool only if still needed. Never invent a tool result.")
-        appendLine("Available tools:")
-        for (spec in specs) {
-            if (spec.params.isEmpty()) {
-                appendLine("- ${spec.name}(): ${spec.description}")
-            } else {
-                val params = spec.params.joinToString("; ") { p ->
-                    val opt = if (p.optional) " (optional)" else ""
-                    "\"${p.name}\": ${p.type}$opt — ${p.description}"
+    /**
+     * Tool instructions for the model. Returns an empty string when the user's
+     * message did not ask for any action — in that case the model is not told
+     * about tools at all and simply answers.
+     */
+    fun promptSection(allowed: Set<String>): String {
+        if (allowed.isEmpty()) return ""
+        val offered = specs.filter { spec -> allowed.any { it.equals(spec.name, ignoreCase = true) } }
+        if (offered.isEmpty()) return ""
+        return buildString {
+            appendLine("TOOL USE")
+            appendLine("The user asked for an action that one of these tools performs.")
+            appendLine("Reply with ONLY one JSON object and nothing else, in this exact shape:")
+            appendLine("""{"tool":"<name>","args":{...}}""")
+            appendLine("Do not wrap the JSON in markdown. After you send it you will receive a message starting with TOOL RESULT; use that result to answer the user. Do not call a tool that is not listed here.")
+            appendLine("Available tools for this request:")
+            for (spec in offered) {
+                if (spec.params.isEmpty()) {
+                    appendLine("- ${spec.name}(): ${spec.description}")
+                } else {
+                    val params = spec.params.joinToString("; ") { p ->
+                        val opt = if (p.optional) " (optional)" else ""
+                        "\"${p.name}\": ${p.type}$opt — ${p.description}"
+                    }
+                    appendLine("- ${spec.name}($params): ${spec.description}")
                 }
-                appendLine("- ${spec.name}($params): ${spec.description}")
             }
-        }
-    }.trimEnd()
+        }.trimEnd()
+    }
 
     /** Executes [call] and returns a compact JSON/text result for the model. */
-    fun execute(call: ToolCall): String {
+    fun execute(call: ToolCall, request: String): String {
         val spec = byName[call.name]
             ?: return errorJson(
                 "Unknown tool '${call.name}'. Available tools: ${specs.joinToString(", ") { it.name }}"
             )
+        if (!ToolIntent.allows(spec.name, request)) {
+            return errorJson(
+                "Tool '${spec.name}' was not requested by the user. Answer the message directly " +
+                    "in plain text without calling any tool."
+            )
+        }
         return try {
             val result = spec.invoke(call.args)
             val encoded = when (result) {
@@ -151,10 +173,13 @@ internal class GgufToolbox(private val tools: AgentTools) {
 }
 
 /**
- * Lenient parser for a tool call reply. Accepts a plain JSON object, a fenced
- * code block, and a couple of common key variants small models produce.
+ * Strict parser for a tool-call reply. The whole message must be one JSON
+ * object (a single fenced block is tolerated), and its tool name must be one of
+ * the tools offered for this turn. Anything else — prose, code samples, an
+ * unrelated JSON object — is treated as a normal answer, not an action.
  */
-internal fun parseToolCall(text: String): ToolCall? {
+internal fun parseToolCall(text: String, allowed: Set<String>): ToolCall? {
+    if (allowed.isEmpty()) return null
     var s = text.trim()
     if (s.startsWith("```")) {
         val firstNewline = s.indexOf('\n')
@@ -163,10 +188,8 @@ internal fun parseToolCall(text: String): ToolCall? {
         if (end >= 0) s = s.substring(0, end)
         s = s.trim()
     }
-    val start = s.indexOf('{')
-    val end = s.lastIndexOf('}')
-    if (start < 0 || end <= start) return null
-    val obj = runCatching { JSONObject(s.substring(start, end + 1)) }.getOrNull() ?: return null
+    val json = leadingJsonObject(s) ?: return null
+    val obj = runCatching { JSONObject(json) }.getOrNull() ?: return null
 
     var name = ""
     var args: JSONObject? = null
@@ -185,6 +208,9 @@ internal fun parseToolCall(text: String): ToolCall? {
                 ?: return null
             ).trim()
     }
+    if (name.isEmpty()) return null
+    if (allowed.none { it.equals(name, ignoreCase = true) }) return null
+
     if (args == null) {
         args = objectArg(obj.opt("args") ?: obj.opt("arguments") ?: obj.opt("parameters") ?: obj.opt("params"))
     }
@@ -198,6 +224,39 @@ internal fun parseToolCall(text: String): ToolCall? {
         args = flat
     }
     return ToolCall(name, args)
+}
+
+/**
+ * Returns the JSON object that starts at index 0, ignoring anything the model
+ * writes after it. String literals and escapes are respected so braces inside
+ * values do not end the object early.
+ */
+private fun leadingJsonObject(s: String): String? {
+    if (s.isEmpty() || s[0] != '{') return null
+    var depth = 0
+    var inString = false
+    var escaped = false
+    for (i in s.indices) {
+        val c = s[i]
+        if (inString) {
+            when {
+                escaped -> escaped = false
+                c == '\\' -> escaped = true
+                c == '"' -> inString = false
+            }
+        } else {
+            when (c) {
+                '"' -> inString = true
+                '{' -> depth++
+                '}' -> {
+                    depth--
+                    if (depth == 0) return s.substring(0, i + 1)
+                    if (depth < 0) return null
+                }
+            }
+        }
+    }
+    return null
 }
 
 private fun objectArg(value: Any?): JSONObject? = when (value) {

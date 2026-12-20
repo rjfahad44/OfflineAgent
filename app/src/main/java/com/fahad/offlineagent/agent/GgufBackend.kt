@@ -22,6 +22,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.nehuatl.llamacpp.LlamaContext
+import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.coroutines.coroutineContext
@@ -34,8 +35,9 @@ import kotlin.coroutines.coroutineContext
  *    Phi, Mistral, ChatML) from GGUF metadata;
  *  - keeps the conversation history itself and sends the full prompt each turn
  *    (the native side reuses the KV cache for the common prefix);
- *  - runs a small JSON tool loop against [AgentTools] so the assistant can still
- *    set timers, save notes, open apps, etc.
+ *  - runs a small JSON tool loop against [AgentTools] — but only when the user's
+ *    message explicitly asks for an action;
+ *  - feeds images through the multimodal projector (mmproj) when one is attached.
  */
 internal class GgufBackend(
     private val store: ModelStore,
@@ -55,6 +57,11 @@ internal class GgufBackend(
     @Volatile
     private var template: ChatTemplate = ChatTemplate(ChatStyle.ChatMl)
 
+    @Volatile
+    private var caps: ModelCapabilities = ModelCapabilities.TextOnly
+
+    override val capabilities: ModelCapabilities get() = caps
+
     /** Context window negotiated with llama.cpp when the model was loaded. */
     @Volatile
     private var activeContext: Int = ModelLimits.DEFAULT_CONTEXT
@@ -70,6 +77,9 @@ internal class GgufBackend(
         val streamed: Boolean,
     )
 
+    /** One loading strategy; retried with smaller contexts when RAM runs out. */
+    private data class Attempt(val context: Int, val useMmap: Boolean)
+
     private inline fun <T> withStateLock(block: () -> T): T {
         stateLock.lock()
         try {
@@ -83,6 +93,43 @@ internal class GgufBackend(
         val file = store.fileFor(model)
         check(file.exists() && file.length() > 0) { "No GGUF model is installed" }
 
+        val projector = store.mmprojFileFor(model)
+        val limits = ModelLimits.forFile(model.format, file)
+        val requested = limits.clamp(settings.get().contextSize)
+
+        // Memory-safe ladder: mmap first (the model stays on disk and pages in
+        // on demand, which is what makes multi-GB models loadable on a phone),
+        // then a plain in-RAM copy with a smaller context, then the minimum.
+        val attempts = buildList {
+            add(Attempt(requested, useMmap = true))
+            if (requested > REDUCED_CONTEXT) add(Attempt(REDUCED_CONTEXT, useMmap = false))
+            add(Attempt(minOf(requested, MIN_CONTEXT_FALLBACK), useMmap = false))
+        }.distinctBy { it.context to it.useMmap }
+
+        var lastReason: String? = null
+        for (attempt in attempts) {
+            try {
+                val loaded = openContext(file, projector, attempt)
+                activeContext = attempt.context
+                template = ChatTemplate.detect(loaded.modelDetails)
+                caps = CapabilityDetector.gguf(loaded.modelDetails, hasProjector = projector != null)
+                stopFlag.set(false)
+                synchronized(historyLock) { history.clear() }
+                ctx = loaded
+                return@withContext
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: UnsatisfiedLinkError) {
+                error("GGUF engine could not start on this device (${e.message ?: "native library missing"})")
+            } catch (t: Throwable) {
+                lastReason = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+                if (isFatalLoadError(lastReason)) break
+            }
+        }
+        error(explainLoadFailure(lastReason, file, requested))
+    }
+
+    private fun openContext(file: File, projector: File?, attempt: Attempt): LlamaContext {
         val pfd = try {
             ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
         } catch (e: Exception) {
@@ -90,42 +137,40 @@ internal class GgufBackend(
         }
         val fd = pfd.detachFd()
 
-        val limits = ModelLimits.forFile(model.format, file)
-        val context = limits.clamp(settings.get().contextSize)
+        val projectorFd = projector?.let { proj ->
+            runCatching {
+                ParcelFileDescriptor.open(proj, ParcelFileDescriptor.MODE_READ_ONLY).detachFd()
+            }.getOrNull()
+        }
 
-        val params = mapOf<String, Any>(
-            "model" to file.absolutePath,
-            "model_fd" to fd,
-            "use_mmap" to false,
-            "use_mlock" to false,
-            "n_ctx" to context,
-            "embedding" to false,
-            "n_batch" to 512,
-            "n_threads" to 0, // let the native side pick (2-4 threads)
-            "n_gpu_layers" to 0, // CPU only in this prebuilt AAR
-            "vocab_only" to false,
-            "lora" to "",
-            "lora_scaled" to 1.0,
-            "rope_freq_base" to 0.0,
-            "rope_freq_scale" to 0.0,
-        )
-        val loaded = try {
+        val params = buildMap<String, Any> {
+            put("model", file.absolutePath)
+            put("model_fd", fd)
+            put("use_mmap", attempt.useMmap)
+            put("use_mlock", false)
+            put("n_ctx", attempt.context)
+            put("embedding", false)
+            put("n_batch", minOf(BATCH, attempt.context))
+            put("n_threads", threadCount)
+            put("n_gpu_layers", 0) // CPU only in this prebuilt AAR
+            put("vocab_only", false)
+            put("lora", "")
+            put("lora_scaled", 1.0)
+            put("rope_freq_base", 0.0)
+            put("rope_freq_scale", 0.0)
+            if (projectorFd != null) put("mmproj_fd", projectorFd)
+        }
+
+        return try {
             LlamaContext(1, params)
         } catch (e: UnsatisfiedLinkError) {
-            // The native library never ran, so the detached fd is still ours.
+            // The native library never ran, so the detached fds are still ours.
             runCatching { ParcelFileDescriptor.adoptFd(fd).close() }
-            error("GGUF engine could not start on this device (${e.message ?: "native library missing"})")
-        } catch (t: Throwable) {
-            // Native initContextWithFd owns model_fd once it is called (it closes it).
-            val reason = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
-            error(if (reason.startsWith("Failed to initialize")) reason else "Could not load GGUF model: $reason")
+            if (projectorFd != null) runCatching { ParcelFileDescriptor.adoptFd(projectorFd).close() }
+            throw e
         }
-        // Native initContextWithFd duplicates and closes model_fd, so it owns it now.
-        activeContext = context
-        template = ChatTemplate.detect(loaded.modelDetails)
-        stopFlag.set(false)
-        synchronized(historyLock) { history.clear() }
-        ctx = loaded
+        // Any other failure: the native side owns model_fd (it closes it), so we
+        // must not touch it again.
     }
 
     override suspend fun applySettings() = Unit // read fresh at each generation
@@ -156,11 +201,11 @@ internal class GgufBackend(
         withStateLock { ctx?.stopCompletion() }
     }
 
-    override fun stream(prompt: String): Flow<String> = callbackFlow {
+    override fun stream(request: ChatRequest): Flow<String> = callbackFlow {
         stopFlag.set(false)
         launch(Dispatchers.IO) {
             try {
-                generate(prompt) { chunk -> trySend(chunk) }
+                generate(request) { chunk -> trySend(chunk) }
                 close()
             } catch (e: CancellationException) {
                 close(e)
@@ -175,16 +220,25 @@ internal class GgufBackend(
         }
     }.buffer(Channel.UNLIMITED)
 
-    private suspend fun generate(userPrompt: String, emitToken: (String) -> Unit) {
+    private suspend fun generate(request: ChatRequest, emitToken: (String) -> Unit) {
         val s = settings.get()
         val tmpl = template
         val toolbox = GgufToolbox(tools)
+
+        // Resolve intent once, from the user's own words. No intent -> no tool
+        // section in the prompt at all, so the model has nothing to call.
+        val allowed = ToolIntent.allowedTools(request.text)
         val system = buildString {
             append(s.effectivePrompt(DEFAULT_SYSTEM_PROMPT).trim())
-            append("\n\n")
-            append(toolbox.promptSection())
+            val section = toolbox.promptSection(allowed)
+            if (section.isNotEmpty()) {
+                append("\n\n")
+                append(section)
+            }
         }
-        synchronized(historyLock) { history += GgufMsg("user", userPrompt) }
+
+        val imagePath = request.imagePath?.takeIf { caps.vision }
+        synchronized(historyLock) { history += GgufMsg("user", userContent(request.text, imagePath != null)) }
 
         var rounds = 0
         while (true) {
@@ -192,7 +246,9 @@ internal class GgufBackend(
             if (stopFlag.get()) return
 
             val prompt = buildPromptWithinBudget(system, tmpl)
-            val outcome = completeOnce(prompt, s, tmpl, emitToken)
+            // The image only belongs to the user's first turn; re-attaching it
+            // after a tool result would pay the vision-token cost twice.
+            val outcome = completeOnce(prompt, s, tmpl, emitToken, if (rounds == 0) imagePath else null)
 
             // If the user pressed Stop, keep whatever was generated so the next
             // message continues naturally, then propagate the cancellation.
@@ -203,19 +259,19 @@ internal class GgufBackend(
             }
             if (stopFlag.get()) return
 
-            val call = if (!outcome.streamed) parseToolCall(outcome.text) else null
+            val call = if (!outcome.streamed) parseToolCall(outcome.text, allowed) else null
             if (call != null) {
                 if (rounds >= MAX_TOOL_ROUNDS) {
                     error("The model kept calling tools without giving an answer")
                 }
                 rounds++
                 appendHistory(GgufMsg("assistant", outcome.text))
-                val result = toolbox.execute(call)
+                val result = toolbox.execute(call, request.text)
                 appendHistory(
                     GgufMsg(
                         "user",
                         "TOOL RESULT (${call.name}): $result\n" +
-                            "Use this result to answer the user. Reply with only a JSON tool call if another tool is still needed.",
+                            "Use this result to answer the user in plain text.",
                     )
                 )
                 continue
@@ -226,6 +282,14 @@ internal class GgufBackend(
             if (answer.isNotBlank()) appendHistory(GgufMsg("assistant", answer))
             return
         }
+    }
+
+    /** Keeps the transcript readable and tells the model an image is attached. */
+    private fun userContent(text: String, hasImage: Boolean): String {
+        val trimmed = text.trim()
+        if (!hasImage) return trimmed
+        return if (trimmed.isEmpty()) "[The user attached an image. Describe and answer.]"
+        else "$trimmed\n[An image is attached to this message.]"
     }
 
     private fun appendHistory(msg: GgufMsg) {
@@ -267,20 +331,27 @@ internal class GgufBackend(
         s: SettingsStore.Snapshot,
         tmpl: ChatTemplate,
         emitToken: (String) -> Unit,
+        imagePath: String?,
     ): Outcome {
         val gate = AnswerGate(tmpl.stopMarkers, emitToken)
-        val params = mapOf<String, Any>(
-            "prompt" to prompt,
-            "emit_partial_completion" to true,
-            "n_predict" to maxNewTokens(),
-            "temperature" to s.temperature.toDouble(),
-            "top_k" to s.topK,
-            "top_p" to s.topP.toDouble(),
-            "min_p" to 0.05,
-            "seed" to -1,
-            "n_threads" to 0,
-            "stop" to tmpl.stopMarkers,
-        )
+        val imageFd = imagePath?.let { path ->
+            runCatching {
+                ParcelFileDescriptor.open(File(path), ParcelFileDescriptor.MODE_READ_ONLY).detachFd()
+            }.getOrNull()
+        }
+        val params = buildMap<String, Any> {
+            put("prompt", prompt)
+            put("emit_partial_completion", true)
+            put("n_predict", maxNewTokens())
+            put("temperature", s.temperature.toDouble())
+            put("top_k", s.topK)
+            put("top_p", s.topP.toDouble())
+            put("min_p", 0.05)
+            put("seed", -1)
+            put("n_threads", threadCount)
+            put("stop", tmpl.stopMarkers)
+            if (imageFd != null) put("image_fds", listOf(imageFd))
+        }
         nativeMutex.withLock {
             val c = ctx ?: error("GGUF engine is not loaded")
             gate.onStop = { runCatching { c.stopCompletion() } }
@@ -295,6 +366,47 @@ internal class GgufBackend(
         private const val MAX_NEW_TOKENS = 1024
         private const val MIN_NEW_TOKENS = 128
         private const val MAX_TOOL_ROUNDS = 4
+        private const val BATCH = 512
+        private const val REDUCED_CONTEXT = 2048
+        private const val MIN_CONTEXT_FALLBACK = 1024
+
+        /** llama.cpp wants an explicit positive thread count; leave headroom for the UI. */
+        private val threadCount: Int
+            get() = (Runtime.getRuntime().availableProcessors() - 1).coerceIn(2, 6)
+
+        private fun isFatalLoadError(reason: String): Boolean {
+            val r = reason.lowercase()
+            return r.contains("architect") || r.contains("unsupported model") ||
+                r.contains("unknown model") || r.contains("unknown architecture") ||
+                r.contains("not gguf") || r.contains("invalid magic") ||
+                r.contains("tensor") || r.contains("quant") || r.contains("vocab") ||
+                r.contains("projector") || r.contains("mmproj") || r.contains("clip")
+        }
+
+        private fun explainLoadFailure(reason: String?, file: File, context: Int): String {
+            val r = reason.orEmpty()
+            val low = r.lowercase()
+            val size = ModelStore.humanSize(file.length())
+            val hint = when {
+                low.contains("memory") || low.contains("alloc") || low.contains("oom") ->
+                    "The phone ran out of RAM loading this $size model at $context tokens. " +
+                        "Try a smaller quantization (Q4_K_M or Q4_0), lower the context size, or close other apps."
+                low.contains("architect") || low.contains("unsupported model") || low.contains("unknown model") ->
+                    "This model's architecture is not supported by the bundled llama.cpp build. " +
+                        "Try a different GGUF file (for example a Llama, Gemma, Phi, Qwen or Mistral model)."
+                low.contains("tensor") || low.contains("quant") ->
+                    "This GGUF quantization is not supported by the bundled llama.cpp build. " +
+                        "Try a Q4_K_M, Q4_0 or Q8_0 file."
+                low.contains("vocab") || low.contains("tokenizer") ->
+                    "The model file looks incomplete: its tokenizer/vocabulary could not be read. " +
+                        "The download may be truncated."
+                low.contains("projector") || low.contains("mmproj") ->
+                    "The vision projector (mmproj) does not match this model. Use the mmproj from the same repository."
+                else -> "llama.cpp could not load this $size model."
+            }
+            val detail = if (r.isNotBlank()) "\n\nDetails: $r" else ""
+            return "Could not load the GGUF model. $hint$detail"
+        }
     }
 }
 
@@ -441,7 +553,7 @@ private class ChatTemplate(
 /**
  * Decides whether the model is producing a normal answer (stream it to the UI)
  * or a JSON tool call (buffer it until complete so it isn't shown to the user).
- * Also hides `<think>...</think>` blocks and trims template stop markers.
+ * Also hides ` thinking...</think>` blocks and trims template stop markers.
  */
 private class AnswerGate(
     stops: List<String>,
@@ -497,7 +609,7 @@ private class AnswerGate(
         if (trimmed.isEmpty()) return
         val lower = trimmed.lowercase()
 
-        // Wait while the output could still become a <think> block.
+        // Wait while the output could still become a  thinking block.
         if (trimmed.length < THINK_OPEN.length && THINK_OPEN.startsWith(trimmed, ignoreCase = true)) return
         if (trimmed.startsWith(THINK_OPEN, ignoreCase = true)) {
             val rest = trimmed.substring(THINK_OPEN.length)
@@ -609,7 +721,7 @@ private class AnswerGate(
     }
 
     companion object {
-        private const val THINK_OPEN = "<think>"
+        private const val THINK_OPEN = " thinking"
         private const val THINK_CLOSE = "</think>"
         private val TOOL_PREFIXES = listOf("tool", "<tool", "json", "<|tool")
     }

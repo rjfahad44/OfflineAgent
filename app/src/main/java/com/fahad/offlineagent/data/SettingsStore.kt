@@ -35,6 +35,8 @@ class SettingsStore(context: Context) {
         val activeModelId: String? = null,
         /** Context window (input + output tokens) requested when the model loads. */
         val contextSize: Int = ModelLimits.DEFAULT_CONTEXT,
+        /** Read assistant replies aloud with the system text-to-speech engine. */
+        val speakReplies: Boolean = false,
     ) {
         fun effectivePrompt(defaultPrompt: String): String =
             customPrompt?.takeIf { it.isNotBlank() } ?: defaultPrompt
@@ -51,6 +53,7 @@ class SettingsStore(context: Context) {
         }.getOrDefault(ModelFormat.LiteRtLm),
         activeModelId = prefs.getString(KEY_MODEL_ID, null)?.takeIf { it.isNotBlank() },
         contextSize = prefs.getInt(KEY_CONTEXT, ModelLimits.DEFAULT_CONTEXT).coerceAtLeast(1),
+        speakReplies = prefs.getBoolean(KEY_SPEAK, false),
     )
 
     fun update(
@@ -62,6 +65,7 @@ class SettingsStore(context: Context) {
         modelFormat: ModelFormat? = null,
         activeModelId: String? = null,
         contextSize: Int? = null,
+        speakReplies: Boolean? = null,
     ) {
         prefs.edit().apply {
             temperature?.let { putFloat(KEY_TEMP, it) }
@@ -72,6 +76,7 @@ class SettingsStore(context: Context) {
             modelFormat?.let { putString(KEY_FORMAT, it.name) }
             activeModelId?.let { putString(KEY_MODEL_ID, it) }
             contextSize?.let { putInt(KEY_CONTEXT, it) }
+            speakReplies?.let { putBoolean(KEY_SPEAK, it) }
             apply()
         }
     }
@@ -101,5 +106,6 @@ class SettingsStore(context: Context) {
         private const val KEY_FORMAT = "model_format"
         private const val KEY_MODEL_ID = "active_model_id"
         private const val KEY_CONTEXT = "context_size"
+        private const val KEY_SPEAK = "speak_replies"
     }
 }

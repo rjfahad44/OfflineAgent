@@ -1,5 +1,6 @@
 package com.fahad.offlineagent.ui
 
+import android.content.Context
 import android.net.Uri
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
@@ -9,6 +10,8 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.fahad.offlineagent.AgentApp
 import com.fahad.offlineagent.agent.AgentEngine
+import com.fahad.offlineagent.agent.ChatRequest
+import com.fahad.offlineagent.agent.ModelCapabilities
 import com.fahad.offlineagent.data.HistoryDao
 import com.fahad.offlineagent.data.MessageEntity
 import com.fahad.offlineagent.data.ModelDownloader
@@ -32,6 +35,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 enum class Role { User, Agent }
 enum class Phase { NeedsModel, Loading, Ready, Error }
@@ -39,7 +43,14 @@ enum class Screen { Chat, Notes, Settings }
 enum class ModelBusy { Idle, Downloading, Importing, Loading }
 
 @Immutable
-data class ChatMessage(val id: Long, val role: Role, val text: String, val streaming: Boolean = false)
+data class ChatMessage(
+    val id: Long,
+    val role: Role,
+    val text: String,
+    val streaming: Boolean = false,
+    /** Local file path of the image attached to a user message, if any. */
+    val imagePath: String? = null,
+)
 
 data class ThreadUi(val id: Long, val title: String, val updatedAt: Long)
 data class NoteUi(val id: Long, val text: String, val createdAt: Long)
@@ -72,6 +83,10 @@ data class SettingsUi(
     val contextStep: Int,
     /** False when the active model has a fixed context window. */
     val contextAdjustable: Boolean,
+    /** File name of the GGUF vision projector attached to the active model. */
+    val mmprojName: String?,
+    /** Read assistant replies aloud with text-to-speech. */
+    val speakReplies: Boolean,
 )
 
 @Immutable
@@ -90,6 +105,16 @@ data class ChatUiState(
     val settings: SettingsUi? = null,
     val modelBusy: ModelBusy = ModelBusy.Idle,
     val notice: String? = null,
+    /** Capabilities of the loaded model, detected from the model itself. */
+    val capabilities: ModelCapabilities = ModelCapabilities.TextOnly,
+    /** Image attached to the next message, waiting to be sent. */
+    val pendingImage: String? = null,
+    /** Device speech recognizer is available (mic button shown). */
+    val voiceAvailable: Boolean = false,
+    /** Speech recognition is listening right now. */
+    val listening: Boolean = false,
+    /** Transcript handed from the recognizer to the composer. */
+    val dictationText: String? = null,
 )
 
 class ChatViewModel(
@@ -99,7 +124,10 @@ class ChatViewModel(
     private val settings: SettingsStore,
     private val history: HistoryDao,
     private val notes: NoteDao,
+    context: Context,
 ) : ViewModel() {
+
+    private val appContext = context.applicationContext
 
     @Volatile
     private var modelLimits: ModelLimits = ModelLimits.Default
@@ -120,6 +148,15 @@ class ChatViewModel(
     )
     val ui: StateFlow<ChatUiState> = _ui.asStateFlow()
 
+    private val dictation = Dictation(
+        appContext,
+        onText = { text -> _ui.update { it.copy(dictationText = text, listening = false) } },
+        onListening = { listening -> _ui.update { it.copy(listening = listening) } },
+        onError = { message -> _ui.update { it.copy(listening = false, notice = message) } },
+    )
+
+    private val speaker = Speaker(appContext)
+
     private var genJob: Job? = null
     private var modelJob: Job? = null
     private var settingsJob: Job? = null
@@ -127,6 +164,7 @@ class ChatViewModel(
     private var currentTitle: String? = null
 
     init {
+        _ui.update { it.copy(voiceAvailable = dictation.isAvailable) }
         val active = initialActive
         if (active != null) {
             if (initialSnapshot.activeModelId != active.id || initialSnapshot.modelFormat != active.format) {
@@ -135,6 +173,12 @@ class ChatViewModel(
             loadEngine()
         }
         loadSettings()
+    }
+
+    override fun onCleared() {
+        dictation.destroy()
+        speaker.shutdown()
+        super.onCleared()
     }
 
     private fun buildModelItems(
@@ -174,6 +218,8 @@ class ChatViewModel(
         contextMax = limits.max,
         contextStep = limits.step,
         contextAdjustable = limits.adjustable,
+        mmprojName = active?.mmprojFileName,
+        speakReplies = s.speakReplies,
     )
 
     /** Updates the model parts of the settings UI immediately after a selection/import. */
@@ -181,11 +227,14 @@ class ChatViewModel(
         _ui.update { state ->
             val s = state.settings ?: return@update state
             state.copy(
+                capabilities = ModelCapabilities.TextOnly,
+                pendingImage = null,
                 settings = s.copy(
                     format = active?.format ?: s.format,
                     models = buildModelItems(models, active),
                     modelInfo = activeModelInfo(active),
                     modelBytes = active?.sizeBytes ?: 0L,
+                    mmprojName = active?.mmprojFileName,
                 ),
             )
         }
@@ -228,6 +277,8 @@ class ChatViewModel(
                         modelBusy = ModelBusy.Idle,
                         modelProgress = null,
                         generating = false,
+                        capabilities = agent.capabilities,
+                        pendingImage = null,
                     )
                 }
                 loadSettings()
@@ -239,6 +290,8 @@ class ChatViewModel(
                         modelBusy = ModelBusy.Idle,
                         modelProgress = null,
                         generating = false,
+                        capabilities = ModelCapabilities.TextOnly,
+                        pendingImage = null,
                         error = failure.message ?: "Could not load the model",
                     )
                 }
@@ -296,6 +349,8 @@ class ChatViewModel(
                     activeThreadId = null,
                     modelThreadId = null,
                     generating = false,
+                    capabilities = ModelCapabilities.TextOnly,
+                    pendingImage = null,
                 )
             }
             loadSettings()
@@ -347,6 +402,52 @@ class ChatViewModel(
                         error = t.message ?: "Could not download the model",
                     )
                 }
+            }
+        }
+    }
+
+    /** Adds the GGUF multimodal projector (mmproj) that enables image input. */
+    fun importMmproj(uri: Uri) {
+        val snap = settings.get()
+        val active = store.resolveActive(snap.activeModelId, snap.modelFormat) ?: return
+        if (active.format != ModelFormat.Gguf) return
+        startModelJob {
+            _ui.update { it.copy(modelBusy = ModelBusy.Importing, notice = null, error = null) }
+            try {
+                withContext(Dispatchers.IO) { store.attachMmproj(active.id, uri) }
+                currentCoroutineContext().ensureActive()
+                applyActiveModelUi(store.find(active.id) ?: active)
+                loadSettings()
+                reloadModel()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                _ui.update {
+                    it.copy(
+                        modelBusy = ModelBusy.Idle,
+                        modelProgress = null,
+                        notice = "Could not add the vision projector: ${t.message ?: "unknown error"}",
+                    )
+                }
+            }
+        }
+    }
+
+    fun removeMmproj() {
+        val snap = settings.get()
+        val active = store.resolveActive(snap.activeModelId, snap.modelFormat) ?: return
+        if (active.format != ModelFormat.Gguf) return
+        startModelJob {
+            try {
+                withContext(Dispatchers.IO) { store.detachMmproj(active.id) }
+                currentCoroutineContext().ensureActive()
+                applyActiveModelUi(store.find(active.id) ?: active)
+                loadSettings()
+                reloadModel()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                _ui.update { it.copy(notice = "Could not remove the vision projector: ${t.message ?: "unknown error"}") }
             }
         }
     }
@@ -408,6 +509,8 @@ class ChatViewModel(
                     activeThreadId = null,
                     modelThreadId = null,
                     generating = false,
+                    capabilities = agent.capabilities,
+                    pendingImage = null,
                     error = null,
                 )
             }
@@ -418,6 +521,8 @@ class ChatViewModel(
                     phase = Phase.Error,
                     modelBusy = ModelBusy.Idle,
                     modelProgress = null,
+                    capabilities = ModelCapabilities.TextOnly,
+                    pendingImage = null,
                     error = failure.message ?: "Could not load the model",
                     generating = false,
                 )
@@ -477,12 +582,15 @@ class ChatViewModel(
                         activeThreadId = null,
                         modelThreadId = null,
                         generating = false,
+                        capabilities = ModelCapabilities.TextOnly,
+                        pendingImage = null,
                         notice = "Model deleted",
                         error = null,
                         settings = it.settings?.copy(
                             models = buildModelItems(all, null),
                             modelInfo = activeModelInfo(null),
                             modelBytes = 0L,
+                            mmprojName = null,
                         ),
                     )
                 }
@@ -493,11 +601,89 @@ class ChatViewModel(
 
     fun dismissNotice() = _ui.update { it.copy(notice = null, error = null) }
 
+    /** Shows a transient message (used for permission / input errors). */
+    fun postNotice(message: String) = _ui.update { it.copy(notice = message) }
+
     // ---- Appearance -------------------------------------------------------
 
     fun setTheme(mode: ThemeMode) {
         settings.setTheme(mode)
         _ui.update { s -> s.copy(settings = s.settings?.copy(theme = mode)) }
+    }
+
+    fun setSpeakReplies(enabled: Boolean) {
+        settings.update(speakReplies = enabled)
+        if (!enabled) speaker.stop()
+        loadSettings()
+    }
+
+    // ---- Voice --------------------------------------------------------------
+
+    fun startDictation() {
+        val state = _ui.value
+        if (state.phase != Phase.Ready || state.generating) return
+        if (state.listening) dictation.stop() else dictation.start()
+    }
+
+    fun consumeDictation() = _ui.update { it.copy(dictationText = null) }
+
+    // ---- Image attachment ---------------------------------------------------
+
+    /** Copies a picked image into app storage and stages it for the next message. */
+    fun attachImage(uri: Uri) {
+        if (!_ui.value.capabilities.vision) {
+            _ui.update {
+                it.copy(notice = "The loaded model does not accept images. Load a vision model to attach photos.")
+            }
+            return
+        }
+        viewModelScope.launch {
+            val path = withContext(Dispatchers.IO) { runCatching { copyImageToApp(uri) }.getOrNull() }
+            if (path == null) {
+                _ui.update { it.copy(notice = "Could not attach that image") }
+            } else {
+                var replaced: String? = null
+                _ui.update { s ->
+                    replaced = s.pendingImage
+                    s.copy(pendingImage = path, notice = null)
+                }
+                replaced?.takeIf { it != path }?.let { deleteRootedFile(it) }
+            }
+        }
+    }
+
+    fun clearPendingImage() {
+        var path: String? = null
+        _ui.update { s ->
+            path = s.pendingImage
+            s.copy(pendingImage = null)
+        }
+        path?.let { deleteRootedFile(it) }
+    }
+
+    /** Only deletes files inside our own chat-images directory. */
+    private fun deleteRootedFile(path: String) = viewModelScope.launch(Dispatchers.IO) {
+        runCatching {
+            val root = File(appContext.filesDir, "chat-images").canonicalFile
+            val file = File(path).canonicalFile
+            if (file.parentFile == root) file.delete()
+        }
+    }
+
+    private fun copyImageToApp(uri: Uri): String {
+        val dir = File(appContext.filesDir, "chat-images").apply { mkdirs() }
+        val target = File(dir, "img-${System.currentTimeMillis()}.jpg")
+        try {
+            val input = appContext.contentResolver.openInputStream(uri) ?: error("Cannot open image")
+            input.use { source ->
+                target.outputStream().use { out -> source.copyTo(out, 1 shl 16) }
+            }
+            check(target.length() > 0L) { "Selected image is empty" }
+            return target.absolutePath
+        } catch (t: Throwable) {
+            target.delete()
+            throw t
+        }
     }
 
     // ---- Navigation -------------------------------------------------------
@@ -517,18 +703,21 @@ class ChatViewModel(
     // ---- Chat -------------------------------------------------------------
 
     fun send(text: String) {
-        val prompt = text.trim()
+        val typed = text.trim()
         val state = _ui.value
-        if (prompt.isEmpty() || state.generating || state.phase != Phase.Ready) return
+        val image = state.pendingImage
+        if ((typed.isEmpty() && image == null) || state.generating || state.phase != Phase.Ready) return
         if (state.activeThreadId != state.modelThreadId) return // older thread, read-only
 
+        val prompt = typed.ifBlank { "What is in this image?" }
         val replyId = nextId + 1
         _ui.update {
             it.copy(
                 messages = it.messages +
-                    ChatMessage(nextId, Role.User, prompt) +
+                    ChatMessage(nextId, Role.User, prompt, imagePath = image) +
                     ChatMessage(replyId, Role.Agent, "", streaming = true),
                 generating = true,
+                pendingImage = null,
                 screen = Screen.Chat,
             )
         }
@@ -546,7 +735,13 @@ class ChatViewModel(
                     _ui.update { s -> s.copy(modelThreadId = id, activeThreadId = id) }
                 }
                 history.insertMessage(
-                    MessageEntity(threadId = id, role = "user", text = prompt, createdAt = System.currentTimeMillis())
+                    MessageEntity(
+                        threadId = id,
+                        role = "user",
+                        text = prompt,
+                        createdAt = System.currentTimeMillis(),
+                        imagePath = image,
+                    )
                 )
                 history.touchThread(id, currentTitle ?: prompt.take(40), System.currentTimeMillis())
                 id
@@ -555,7 +750,7 @@ class ChatViewModel(
             val sb = StringBuilder()
             var lastPublish = 0L
             try {
-                agent.stream(prompt).collect { chunk ->
+                agent.stream(ChatRequest(prompt, image)).collect { chunk ->
                     sb.append(chunk)
                     val now = android.os.SystemClock.uptimeMillis()
                     if (now - lastPublish >= 50) {
@@ -566,6 +761,7 @@ class ChatViewModel(
                 val finalText = sb.toString().ifBlank { "(no response)" }
                 publish(replyId, finalText, streaming = false)
                 persistAgentMessage(threadId, finalText)
+                if (settings.get().speakReplies && finalText != "(no response)") speaker.speak(finalText)
             } catch (e: CancellationException) {
                 val partial = sb.toString()
                 if (partial.isNotBlank()) persistAgentMessage(threadId, partial)
@@ -585,9 +781,13 @@ class ChatViewModel(
         refreshThreads()
     }
 
-    fun stop() { genJob?.cancel() }
+    fun stop() {
+        speaker.stop()
+        genJob?.cancel()
+    }
 
     fun newChat() {
+        speaker.stop()
         genJob?.cancel()
         viewModelScope.launch {
             genJob?.cancelAndJoin()
@@ -600,6 +800,7 @@ class ChatViewModel(
                     generating = false,
                     activeThreadId = null,
                     modelThreadId = null,
+                    pendingImage = null,
                     screen = Screen.Chat,
                 )
             }
@@ -616,6 +817,7 @@ class ChatViewModel(
                     id = it.id,
                     role = if (it.role == "user") Role.User else Role.Agent,
                     text = it.text,
+                    imagePath = it.imagePath,
                 )
             }
             _ui.update {
@@ -753,6 +955,7 @@ class ChatViewModel(
                     settings = app.container.settingsStore,
                     history = app.container.historyDao,
                     notes = app.container.noteDao,
+                    context = app,
                 )
             }
         }
