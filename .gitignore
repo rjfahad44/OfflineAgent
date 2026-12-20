@@ -11,6 +11,8 @@ local.properties
 
 # Android Studio local files
 *.iml
+.idea
+/.idea
 .idea/caches/
 .idea/libraries/
 .idea/modules.xml
