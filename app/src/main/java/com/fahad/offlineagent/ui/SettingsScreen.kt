@@ -89,12 +89,15 @@ fun SettingsScreen(
     onClearHistory: () -> Unit,
     onImportModel: (Uri) -> Unit,
     onDownloadModel: (String, ModelFormat) -> Unit,
+    onDownloadRecommended: (String) -> Unit,
     onCancelModel: () -> Unit,
     onDeleteModel: (String) -> Unit,
     onLoadModel: () -> Unit,
     onSelectModel: (String) -> Unit,
     onAttachMmproj: (Uri) -> Unit,
     onRemoveMmproj: () -> Unit,
+    onMemoryEnabledChange: (Boolean) -> Unit,
+    onClearMemories: () -> Unit,
 ) {
     var temp by remember(settings) { mutableFloatStateOf(settings.temperature) }
     var topK by remember(settings) { mutableIntStateOf(settings.topK) }
@@ -253,6 +256,11 @@ fun SettingsScreen(
                 }
 
                 if (settings.models.isNotEmpty()) {
+                    Text(
+                        "Added models",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         settings.models.forEach { model ->
                             ModelItemRow(
@@ -266,9 +274,20 @@ fun SettingsScreen(
                     }
                 } else {
                     Text(
-                        "No models added yet. Import a file or download one below.",
+                        "No models added yet. Download a recommended model or import a file below.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+
+                if (settings.catalog.isNotEmpty()) {
+                    RecommendedModelsSection(
+                        catalog = settings.catalog,
+                        modelBusy = modelBusy,
+                        modelProgress = modelProgress,
+                        onDownload = onDownloadRecommended,
+                        onUse = onSelectModel,
+                        onCancel = onCancelModel,
                     )
                 }
 
@@ -442,6 +461,34 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+            }
+
+            // ---- Memory --------------------------------------------------
+            Section("Memory") {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Remember across chats", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            if (settings.memoryCount > 0) {
+                                "${settings.memoryCount} fact${if (settings.memoryCount == 1) "" else "s"} remembered from your conversations. Stored only on this phone."
+                            } else {
+                                "Facts you share (name, preferences, people…) are remembered so new chats keep your context."
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = settings.memoryEnabled,
+                        onCheckedChange = onMemoryEnabledChange,
+                    )
+                }
+                if (settings.memoryCount > 0) {
+                    TextButton(
+                        onClick = onClearMemories,
+                        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                    ) { Text("Clear remembered facts") }
+                }
             }
 
             // ---- Performance --------------------------------------------

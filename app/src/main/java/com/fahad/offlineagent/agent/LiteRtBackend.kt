@@ -1,7 +1,8 @@
+@file:OptIn(com.google.ai.edge.litertlm.ExperimentalApi::class)
+
 package com.fahad.offlineagent.agent
 
 import android.content.Context
-import com.fahad.offlineagent.data.ModelFormat
 import com.fahad.offlineagent.data.ModelLimits
 import com.fahad.offlineagent.data.ModelStore
 import com.fahad.offlineagent.data.SettingsStore
@@ -26,6 +27,10 @@ import kotlinx.coroutines.withContext
  * Tools are registered for the whole conversation, so [AgentTools] guards every
  * action against the current user message: LiteRT-LM may *ask* to set an alarm,
  * but nothing happens unless the user actually asked for one.
+ *
+ * The backend also keeps the transcript in memory so the conversation can be
+ * rebuilt (after a stop, an edit, a reopened saved chat or a settings change)
+ * with `ConversationConfig.initialMessages` instead of losing context.
  */
 internal class LiteRtBackend(
     context: Context,
@@ -42,20 +47,44 @@ internal class LiteRtBackend(
     /** Serialises conversation creation/replacement so a failed turn can recover cleanly. */
     private val conversationMutex = Mutex()
 
+    @Volatile
+    private var contextWindowTokens: Int = ModelLimits.DEFAULT_CONTEXT
+
+    @Volatile
+    private var usedTokens: Int = 0
+
+    @Volatile
+    private var latestUsage: TokenUsage? = null
+
+    private val turnsLock = Any()
+    private val turns = mutableListOf<ChatTurn>()
+
+    private val activeEpoch = java.util.concurrent.atomic.AtomicLong(0)
+    private val epochCounter = java.util.concurrent.atomic.AtomicLong(0)
+
     override val capabilities: ModelCapabilities get() = caps
+    override val contextWindow: Int get() = contextWindowTokens
+    override fun contextUsed(): Int = usedTokens
+    override fun lastUsage(): TokenUsage? = latestUsage
 
     override suspend fun load() = withContext(Dispatchers.Default) {
         // Detect from the model itself before the engine starts, so image input
         // is only offered when the file actually has a vision encoder.
-        caps = CapabilityDetector.liteRt(store.fileFor(model))
+        val file = store.fileFor(model)
+        caps = CapabilityDetector.liteRt(file)
+        val limits = ModelLimits.forFile(model.format, file)
+        val window = if (limits.adjustable) limits.clamp(settings.get().contextSize) else limits.max
+        contextWindowTokens = window
         val e = try {
-            createEngine(Backend.GPU())
+            createEngine(Backend.GPU(), limits)
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
-            createEngine(Backend.CPU()) // fallback if GPU unsupported
+            createEngine(Backend.CPU(), limits) // fallback if GPU unsupported
         }
         try {
             engine = e
+            synchronized(turnsLock) { turns.clear() }
+            usageReset()
             conversation = newConversation(e)
         } catch (t: Throwable) {
             runCatching { conversation?.close() }
@@ -66,9 +95,8 @@ internal class LiteRtBackend(
         }
     }
 
-    private fun createEngine(backend: Backend): Engine {
+    private fun createEngine(backend: Backend, limits: ModelLimits): Engine {
         val file = store.fileFor(model)
-        val limits = ModelLimits.forFile(model.format, file)
         val maxTokens = if (limits.adjustable) limits.clamp(settings.get().contextSize) else null
         val config = EngineConfig(
             modelPath = file.absolutePath,
@@ -98,47 +126,176 @@ internal class LiteRtBackend(
         return SamplerConfig(topK = s.topK, topP = s.topP.toDouble(), temperature = s.temperature.toDouble())
     }
 
-    private fun newConversation(e: Engine): Conversation = e.createConversation(
-        ConversationConfig(
-            systemInstruction = Contents.of(settings.get().effectivePrompt(DEFAULT_SYSTEM_PROMPT)),
-            tools = listOf(tool(tools)),
-            samplerConfig = currentSampler(),
-        )
-    )
+    private fun systemPrompt(): String = settings.get().effectivePrompt(DEFAULT_SYSTEM_PROMPT)
+
+    /** Turns that fit in ~55% of the context window, oldest dropped first. */
+    private fun historySnapshot(): List<ChatTurn> {
+        val all = synchronized(turnsLock) { turns.toList() }
+        val budget = (contextWindowTokens * 0.55).toInt().coerceAtLeast(256)
+        val kept = ArrayDeque<ChatTurn>()
+        var used = 0
+        for (turn in all.asReversed()) {
+            val cost = estimateTokens(turn.text) + 8
+            if (used + cost > budget && kept.isNotEmpty()) break
+            kept.addFirst(turn)
+            used += cost
+        }
+        return kept.toList()
+    }
+
+    private fun newConversation(e: Engine): Conversation {
+        val history = historySnapshot()
+        val system = systemPrompt()
+        val toolsList = listOf(tool(tools))
+        val sampler = currentSampler()
+        if (history.isEmpty()) {
+            return e.createConversation(
+                ConversationConfig(
+                    systemInstruction = Contents.of(system),
+                    tools = toolsList,
+                    samplerConfig = sampler,
+                )
+            )
+        }
+        val initial = history.map { turn ->
+            if (turn.role == "assistant" || turn.role == "agent") Message.model(turn.text)
+            else Message.user(turn.text)
+        }
+        return try {
+            e.createConversation(
+                ConversationConfig(
+                    systemInstruction = Contents.of(system),
+                    initialMessages = initial,
+                    tools = toolsList,
+                    samplerConfig = sampler,
+                )
+            )
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            // Some model builds reject pre-seeded messages; keep continuity by
+            // putting a compact transcript into the system instruction instead.
+            val transcript = buildString {
+                append(system.trim())
+                append("\n\nCONVERSATION SO FAR (continue this chat; refer back to it when relevant):\n")
+                for (turn in history) {
+                    val who = if (turn.role == "assistant" || turn.role == "agent") "Assistant" else "User"
+                    append(who).append(": ").append(turn.text.trim()).append('\n')
+                }
+            }
+            e.createConversation(
+                ConversationConfig(
+                    systemInstruction = Contents.of(transcript),
+                    tools = toolsList,
+                    samplerConfig = sampler,
+                )
+            )
+        }
+    }
 
     override suspend fun applySettings() {
         replaceConversation()
     }
 
-    override fun stream(request: ChatRequest): Flow<String> = flow {
+    override fun stream(request: ChatRequest): Flow<String> {
+        // Reset stats before collection starts so a very early Stop never reads
+        // the previous turn's usage.
+        latestUsage = null
+        val epoch = epochCounter.incrementAndGet()
+        activeEpoch.set(epoch)
+        return flow {
+        if (activeEpoch.get() != epoch) return@flow
         val conv = conversationOrCreate()
+        if (activeEpoch.get() != epoch) return@flow
         val imagePath = request.imagePath?.takeIf { caps.vision }
+        val mergedText = if (request.extraContext.isBlank()) {
+            request.text
+        } else {
+            request.extraContext.trim() + "\n\n" + request.text
+        }
         val contents = if (imagePath != null) {
             Contents.of(
                 listOf(
-                    Content.Text(request.text),
+                    Content.Text(mergedText),
                     Content.ImageFile(imagePath),
                 )
             )
         } else {
-            Contents.of(request.text)
+            Contents.of(mergedText)
         }
+        synchronized(turnsLock) { turns += ChatTurn("user", request.text) }
+        val answer = StringBuilder()
         try {
-            conv.sendMessageAsync(contents).collect { emit(it.toString()) }
+            conv.sendMessageAsync(contents).collect { message ->
+                val chunk = message.toString()
+                if (chunk.isNotEmpty()) {
+                    answer.append(chunk)
+                    emit(chunk)
+                }
+            }
+            val full = answer.toString()
+            if (full.isNotBlank()) synchronized(turnsLock) { turns += ChatTurn("assistant", full) }
+            if (activeEpoch.get() == epoch) updateUsage(conv)
         } catch (e: CancellationException) {
+            val partial = answer.toString()
+            if (partial.isNotBlank()) synchronized(turnsLock) { turns += ChatTurn("assistant", partial) }
+            // The ViewModel asks the native engine to stop via cancelProcess();
+            // make sure it is called even if the collector is cancelled directly.
+            // Never touch the conversation if a newer request already took over
+            // (a newer stream sets a new positive epoch; only -1 means stopped).
+            val currentEpoch = activeEpoch.get()
+            if (currentEpoch == epoch || currentEpoch == -1L) {
+                runCatching { conv.cancelProcess() }
+                runCatching { updateUsage(conv) }
+            }
             throw e
         } catch (t: Throwable) {
             // A native error (for example a failed vision turn) leaves this
             // Conversation unusable: every later message would fail with
             // "Task failed with state". Drop it so the next message starts a
             // fresh conversation instead of bricking the chat.
+            if (activeEpoch.get() == epoch) updateUsage(conv)
             withContext(NonCancellable) { invalidateConversation(conv) }
             throw friendlyError(t, hadImage = imagePath != null)
+        } finally {
+            activeEpoch.compareAndSet(epoch, 0)
         }
-    }.flowOn(Dispatchers.Default)
+        }.flowOn(Dispatchers.Default)
+    }
+
+    private fun updateUsage(conv: Conversation) {
+        val info = runCatching { conv.getBenchmarkInfo() }.getOrNull()
+        val input = runCatching { info?.lastPrefillTokenCount ?: 0 }.getOrDefault(0).coerceAtLeast(0)
+        val output = runCatching { info?.lastDecodeTokenCount ?: 0 }.getOrDefault(0).coerceAtLeast(0)
+        if (input == 0 && output == 0) return
+        latestUsage = TokenUsage(inputTokens = input, outputTokens = output)
+        val window = contextWindowTokens.coerceAtLeast(1)
+        val live = runCatching { conv.getTokenCount() }.getOrDefault(0)
+        usedTokens = (if (live > 0) live else input + output).coerceIn(0, window)
+    }
+
+    override suspend fun hydrate(turns: List<ChatTurn>) {
+        val clean = turns.mapNotNull { t ->
+            val role = if (t.role == "assistant" || t.role == "agent") "assistant" else "user"
+            t.text.trim().takeIf { it.isNotEmpty() }?.let { ChatTurn(role, it) }
+        }
+        synchronized(turnsLock) {
+            this.turns.clear()
+            this.turns.addAll(clean)
+        }
+        replaceConversation()
+        usageReset()
+        usedTokens = estimateHistoryTokens().coerceAtMost(contextWindowTokens.coerceAtLeast(1))
+    }
 
     override suspend fun resetConversation() {
+        synchronized(turnsLock) { turns.clear() }
+        usageReset()
         replaceConversation()
+    }
+
+    override fun stopGeneration() {
+        activeEpoch.set(-1)
+        runCatching { conversation?.cancelProcess() }
     }
 
     override suspend fun close() {
@@ -152,7 +309,21 @@ internal class LiteRtBackend(
             }
             runCatching { conv?.close() }
             runCatching { eng?.close() }
+            synchronized(turnsLock) { turns.clear() }
+            usageReset()
         }
+    }
+
+    private fun usageReset() {
+        usedTokens = 0
+        latestUsage = null
+    }
+
+    private fun estimateTokens(text: String): Int = (text.length + 2) / 3
+
+    private fun estimateHistoryTokens(): Int {
+        val all = synchronized(turnsLock) { turns.toList() }
+        return all.sumOf { estimateTokens(it.text) + 8 } + estimateTokens(systemPrompt())
     }
 
     /** Reuses the live conversation, or opens a new one after a failed turn. */
@@ -167,7 +338,7 @@ internal class LiteRtBackend(
         newConversation(e).also { conversation = it }
     }
 
-    /** Rebuilds the conversation with the latest system prompt and sampler. */
+    /** Rebuilds the conversation with the latest system prompt, sampler and history. */
     private suspend fun replaceConversation(): Unit = withContext(Dispatchers.Default) {
         val e = engine ?: return@withContext
         val old = conversationMutex.withLock {

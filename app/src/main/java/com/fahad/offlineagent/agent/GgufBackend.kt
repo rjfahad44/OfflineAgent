@@ -66,7 +66,21 @@ internal class GgufBackend(
     @Volatile
     private var activeContext: Int = ModelLimits.DEFAULT_CONTEXT
 
+    override val contextWindow: Int get() = activeContext
+
+    @Volatile
+    private var usedTokens: Int = 0
+
+    @Volatile
+    private var latestUsage: TokenUsage? = null
+
+    override fun contextUsed(): Int = usedTokens
+
+    override fun lastUsage(): TokenUsage? = latestUsage
+
     private val stopFlag = AtomicBoolean(false)
+    private val activeEpoch = java.util.concurrent.atomic.AtomicLong(0)
+    private val epochCounter = java.util.concurrent.atomic.AtomicLong(0)
 
     private val historyLock = Any()
     private val history = mutableListOf<GgufMsg>()
@@ -115,6 +129,8 @@ internal class GgufBackend(
                 caps = CapabilityDetector.gguf(loaded.modelDetails, hasProjector = projector != null)
                 stopFlag.set(false)
                 synchronized(historyLock) { history.clear() }
+                usedTokens = 0
+                latestUsage = null
                 ctx = loaded
                 return@withContext
             } catch (e: CancellationException) {
@@ -177,6 +193,31 @@ internal class GgufBackend(
 
     override suspend fun resetConversation() {
         synchronized(historyLock) { history.clear() }
+        usedTokens = 0
+        latestUsage = null
+    }
+
+    /**
+     * Rebuilds the conversation from a saved transcript. llama.cpp reuses the
+     * KV cache for the common prompt prefix, so continuing a reopened chat works
+     * exactly like an uninterrupted session.
+     */
+    override suspend fun hydrate(turns: List<ChatTurn>) {
+        val clean = turns.mapNotNull { t ->
+            val role = if (t.role == "assistant" || t.role == "agent") "assistant" else "user"
+            t.text.trim().takeIf { it.isNotEmpty() }?.let { GgufMsg(role, it) }
+        }
+        synchronized(historyLock) {
+            history.clear()
+            history.addAll(clean)
+        }
+        latestUsage = null
+        usedTokens = 0
+        if (clean.isNotEmpty()) {
+            val s = settings.get()
+            val prompt = template.render(s.effectivePrompt(DEFAULT_SYSTEM_PROMPT), clean)
+            usedTokens = runCatching { countTokens(prompt).coerceAtMost(activeContext) }.getOrDefault(0)
+        }
     }
 
     override suspend fun close() {
@@ -196,31 +237,53 @@ internal class GgufBackend(
         }
     }
 
-    private fun stopGeneration() {
+    /**
+     * Interrupts native generation immediately. Deliberately does NOT take
+     * [nativeMutex]: the generation itself holds that mutex while blocked inside
+     * llama.cpp, and stopping must never wait for it.
+     */
+    override fun stopGeneration() {
+        activeEpoch.set(-1)
         stopFlag.set(true)
-        withStateLock { ctx?.stopCompletion() }
+        withStateLock { runCatching { ctx?.stopCompletion() } }
     }
 
-    override fun stream(request: ChatRequest): Flow<String> = callbackFlow {
-        stopFlag.set(false)
-        launch(Dispatchers.IO) {
-            try {
-                generate(request) { chunk -> trySend(chunk) }
-                close()
-            } catch (e: CancellationException) {
-                close(e)
-            } catch (t: Throwable) {
-                close(t)
-            }
+    /**
+     * Stops native generation for [epoch] only. A previous stream finishing its
+     * cleanup must never interrupt a newer request that already started.
+     */
+    private fun cancelEpoch(epoch: Long) {
+        if (activeEpoch.compareAndSet(epoch, 0)) {
+            stopFlag.set(true)
+            withStateLock { runCatching { ctx?.stopCompletion() } }
         }
-        try {
-            awaitClose { stopGeneration() }
-        } finally {
-            stopGeneration()
-        }
-    }.buffer(Channel.UNLIMITED)
+    }
 
-    private suspend fun generate(request: ChatRequest, emitToken: (String) -> Unit) {
+    override fun stream(request: ChatRequest): Flow<String> {
+        val epoch = epochCounter.incrementAndGet()
+        activeEpoch.set(epoch)
+        stopFlag.set(false)
+        latestUsage = null
+        return callbackFlow {
+            launch(Dispatchers.IO) {
+                try {
+                    generate(request, epoch) { chunk -> trySend(chunk) }
+                    close()
+                } catch (e: CancellationException) {
+                    close(e)
+                } catch (t: Throwable) {
+                    close(t)
+                }
+            }
+            try {
+                awaitClose { cancelEpoch(epoch) }
+            } finally {
+                cancelEpoch(epoch)
+            }
+        }.buffer(Channel.UNLIMITED)
+    }
+
+    private suspend fun generate(request: ChatRequest, epoch: Long, emitToken: (String) -> Unit) {
         val s = settings.get()
         val tmpl = template
         val toolbox = GgufToolbox(tools)
@@ -230,6 +293,11 @@ internal class GgufBackend(
         val allowed = ToolIntent.allowedTools(request.text)
         val system = buildString {
             append(s.effectivePrompt(DEFAULT_SYSTEM_PROMPT).trim())
+            val extra = request.extraContext.trim()
+            if (extra.isNotEmpty()) {
+                append("\n\n")
+                append(extra)
+            }
             val section = toolbox.promptSection(allowed)
             if (section.isNotEmpty()) {
                 append("\n\n")
@@ -243,21 +311,22 @@ internal class GgufBackend(
         var rounds = 0
         while (true) {
             coroutineContext.ensureActive()
-            if (stopFlag.get()) return
+            if (stopFlag.get() || epoch != activeEpoch.get()) return
 
-            val prompt = buildPromptWithinBudget(system, tmpl)
+            val (prompt, promptTokens) = buildPromptWithinBudget(system, tmpl)
             // The image only belongs to the user's first turn; re-attaching it
             // after a tool result would pay the vision-token cost twice.
             val outcome = completeOnce(prompt, s, tmpl, emitToken, if (rounds == 0) imagePath else null)
 
-            // If the user pressed Stop, keep whatever was generated so the next
-            // message continues naturally, then propagate the cancellation.
-            if (!coroutineContext.isActive) {
-                val partial = outcome.text.trim()
-                if (partial.isNotEmpty()) appendHistory(GgufMsg("assistant", partial))
-                coroutineContext.ensureActive()
+            // If the user pressed Stop (or the job was cancelled), keep whatever
+            // was generated so the next message continues naturally, then finish
+            // or propagate the cancellation. If a newer stream already took over,
+            // leave its history untouched.
+            if (stopFlag.get() || epoch != activeEpoch.get() || !coroutineContext.isActive) {
+                if (shouldSavePartial(epoch)) savePartial(promptTokens, outcome.text)
+                if (!coroutineContext.isActive) coroutineContext.ensureActive()
+                return
             }
-            if (stopFlag.get()) return
 
             val call = if (!outcome.streamed) parseToolCall(outcome.text, allowed) else null
             if (call != null) {
@@ -277,11 +346,38 @@ internal class GgufBackend(
                 continue
             }
 
+            if (stopFlag.get() || epoch != activeEpoch.get()) {
+                if (shouldSavePartial(epoch)) savePartial(promptTokens, outcome.text)
+                return
+            }
+
             val answer = outcome.text
             if (outcome.needsEmit && answer.isNotBlank()) emitToken(answer)
             if (answer.isNotBlank()) appendHistory(GgufMsg("assistant", answer))
+            recordUsage(promptTokens, answer)
             return
         }
+    }
+
+    /** True when this stream was stopped/cancelled and no newer stream has started since. */
+    private fun shouldSavePartial(epoch: Long): Boolean =
+        epochCounter.get() == epoch && activeEpoch.get() <= epoch
+
+    /** Keeps a stopped reply's partial text in history and records its usage. */
+    private suspend fun savePartial(promptTokens: Int, generated: String) {
+        val partial = generated.trim()
+        if (partial.isEmpty()) return
+        appendHistory(GgufMsg("assistant", partial))
+        recordUsage(promptTokens, partial)
+    }
+
+    /** Counts output tokens after a turn and updates the live context meter. */
+    private suspend fun recordUsage(promptTokens: Int, answer: String) {
+        val out = if (answer.isBlank()) 0 else runCatching {
+            withContext(NonCancellable) { countTokens(answer) }
+        }.getOrDefault(0)
+        latestUsage = TokenUsage(inputTokens = promptTokens, outputTokens = out)
+        usedTokens = (promptTokens + out).coerceIn(0, activeContext)
     }
 
     /** Keeps the transcript readable and tells the model an image is attached. */
@@ -298,13 +394,13 @@ internal class GgufBackend(
 
     private fun maxNewTokens(): Int = minOf(MAX_NEW_TOKENS, maxOf(MIN_NEW_TOKENS, activeContext / 3))
 
-    private suspend fun buildPromptWithinBudget(system: String, tmpl: ChatTemplate): String {
+    private suspend fun buildPromptWithinBudget(system: String, tmpl: ChatTemplate): Pair<String, Int> {
         val budget = activeContext - maxNewTokens() - 64
         while (true) {
             val snapshot = synchronized(historyLock) { history.toList() }
             val prompt = tmpl.render(system, snapshot)
             val tokens = countTokens(prompt)
-            if (tokens <= budget) return prompt
+            if (tokens <= budget) return prompt to tokens
 
             val trimmed = synchronized(historyLock) {
                 if (history.size <= 1) {

@@ -114,7 +114,13 @@ class ModelStore(private val context: Context) {
                 fileName = fileName,
                 sizeBytes = o.optLong("sizeBytes", 0L).coerceAtLeast(0L),
                 addedAt = o.optLong("addedAt", 0L),
-                mmprojFileName = o.optString("mmprojFileName").takeIf { it.isNotBlank() },
+                // org.json turns JSON null into the string "null" via optString,
+                // so check isNull explicitly before reading the projector name.
+                mmprojFileName = if (o.isNull("mmprojFileName")) {
+                    null
+                } else {
+                    o.optString("mmprojFileName").takeIf { it.isNotBlank() }
+                },
             )
         }
         return out

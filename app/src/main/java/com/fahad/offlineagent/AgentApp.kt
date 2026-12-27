@@ -7,6 +7,8 @@ import com.fahad.offlineagent.agent.AgentTools
 import com.fahad.offlineagent.data.AppDatabase
 import com.fahad.offlineagent.data.MIGRATION_1_2
 import com.fahad.offlineagent.data.MIGRATION_2_3
+import com.fahad.offlineagent.data.MIGRATION_3_4
+import com.fahad.offlineagent.data.MemoryManager
 import com.fahad.offlineagent.data.ModelDownloader
 import com.fahad.offlineagent.data.ModelStore
 import com.fahad.offlineagent.data.SettingsStore
@@ -25,7 +27,7 @@ class AgentApp : Application() {
 class AppContainer(app: Application) {
     private val db by lazy {
         Room.databaseBuilder(app, AppDatabase::class.java, "agent.db")
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
             .fallbackToDestructiveMigration(dropAllTables = true)
             .build()
     }
@@ -42,4 +44,6 @@ class AppContainer(app: Application) {
     }
     val historyDao by lazy { db.historyDao() }
     val noteDao by lazy { db.noteDao() }
+    val memoryDao by lazy { db.memoryDao() }
+    val memory by lazy { MemoryManager(memoryDao) }
 }

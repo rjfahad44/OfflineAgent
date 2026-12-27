@@ -2,6 +2,7 @@ package com.fahad.offlineagent.ui
 
 import android.content.Context
 import android.net.Uri
+import android.os.SystemClock
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
@@ -11,9 +12,12 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import com.fahad.offlineagent.AgentApp
 import com.fahad.offlineagent.agent.AgentEngine
 import com.fahad.offlineagent.agent.ChatRequest
+import com.fahad.offlineagent.agent.ChatTurn
 import com.fahad.offlineagent.agent.ModelCapabilities
 import com.fahad.offlineagent.data.HistoryDao
+import com.fahad.offlineagent.data.MemoryManager
 import com.fahad.offlineagent.data.MessageEntity
+import com.fahad.offlineagent.data.ModelCatalog
 import com.fahad.offlineagent.data.ModelDownloader
 import com.fahad.offlineagent.data.ModelFormat
 import com.fahad.offlineagent.data.ModelLimits
@@ -24,16 +28,22 @@ import com.fahad.offlineagent.data.StoredModel
 import com.fahad.offlineagent.data.ThemeMode
 import com.fahad.offlineagent.data.ThreadEntity
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -50,10 +60,24 @@ data class ChatMessage(
     val streaming: Boolean = false,
     /** Local file path of the image attached to a user message, if any. */
     val imagePath: String? = null,
-)
+    /** Epoch millis when the message was sent / completed. */
+    val timestamp: Long = System.currentTimeMillis(),
+    /** Live activity label while streaming ("Thinking…", "Generating…"). */
+    val activity: String? = null,
+    // Token usage / speed statistics of an assistant reply.
+    val inputTokens: Int = 0,
+    val outputTokens: Int = 0,
+    val durationMs: Long = 0,
+    val tokensPerSec: Float = 0f,
+    /** Room message id once persisted, used to edit/truncate history. */
+    val dbId: Long? = null,
+) {
+    val totalTokens: Int get() = inputTokens + outputTokens
+}
 
 data class ThreadUi(val id: Long, val title: String, val updatedAt: Long)
 data class NoteUi(val id: Long, val text: String, val createdAt: Long)
+
 /** One entry of the previously added model library. */
 data class ModelItemUi(
     val id: String,
@@ -62,6 +86,19 @@ data class ModelItemUi(
     val sizeBytes: Long,
     val sizeText: String,
     val active: Boolean,
+)
+
+/** One entry of the built-in recommended model catalog. */
+data class CatalogModelUi(
+    val catalogId: String,
+    val name: String,
+    val description: String,
+    val formatLabel: String,
+    val sizeText: String,
+    val tags: List<String>,
+    val installedModelId: String?,
+    val active: Boolean,
+    val downloading: Boolean,
 )
 
 data class SettingsUi(
@@ -73,6 +110,8 @@ data class SettingsUi(
     val format: ModelFormat,
     /** Previously added models, newest first. */
     val models: List<ModelItemUi>,
+    /** Built-in recommended models ready for one-click download. */
+    val catalog: List<CatalogModelUi>,
     val modelInfo: String,
     val modelBytes: Long,
     val theme: ThemeMode,
@@ -87,6 +126,9 @@ data class SettingsUi(
     val mmprojName: String?,
     /** Read assistant replies aloud with text-to-speech. */
     val speakReplies: Boolean,
+    /** Persistent cross-chat memory. */
+    val memoryEnabled: Boolean,
+    val memoryCount: Int,
 )
 
 @Immutable
@@ -96,7 +138,7 @@ data class ChatUiState(
     val messages: List<ChatMessage> = emptyList(),
     val threads: List<ThreadUi> = emptyList(),
     val activeThreadId: Long? = null,
-    /** Thread attached to the live model conversation; others are read-only. */
+    /** Thread attached to the live model conversation. */
     val modelThreadId: Long? = null,
     val generating: Boolean = false,
     val modelProgress: Float? = null,
@@ -115,7 +157,15 @@ data class ChatUiState(
     val listening: Boolean = false,
     /** Transcript handed from the recognizer to the composer. */
     val dictationText: String? = null,
-)
+    /** Loaded engine's full context window in tokens (0 while no model). */
+    val contextWindow: Int = 0,
+    /** Tokens currently used in the loaded engine's context. */
+    val contextUsed: Int = 0,
+    /** Message currently being read aloud, if any. */
+    val speakingMessageId: Long? = null,
+) {
+    val contextRemaining: Int get() = (contextWindow - contextUsed).coerceAtLeast(0)
+}
 
 class ChatViewModel(
     private val agent: AgentEngine,
@@ -124,6 +174,7 @@ class ChatViewModel(
     private val settings: SettingsStore,
     private val history: HistoryDao,
     private val notes: NoteDao,
+    private val memory: MemoryManager,
     context: Context,
 ) : ViewModel() {
 
@@ -131,6 +182,9 @@ class ChatViewModel(
 
     @Volatile
     private var modelLimits: ModelLimits = ModelLimits.Default
+
+    @Volatile
+    private var downloadingCatalogId: String? = null
 
     private val initialSnapshot = settings.get()
     private val initialActive = store.resolveActive(initialSnapshot.activeModelId, initialSnapshot.modelFormat)
@@ -143,6 +197,7 @@ class ChatViewModel(
                 s = initialSnapshot,
                 models = store.list(),
                 active = initialActive,
+                memoryCount = 0,
             ),
         )
     )
@@ -155,13 +210,33 @@ class ChatViewModel(
         onError = { message -> _ui.update { it.copy(listening = false, notice = message) } },
     )
 
-    private val speaker = Speaker(appContext)
+    private val speaker = Speaker(appContext) { utteranceId ->
+        val id = utteranceId?.toLongOrNull()
+        _ui.update { it.copy(speakingMessageId = id) }
+    }
 
-    private var genJob: Job? = null
+    @Volatile private var genJob: Job? = null
+    @Volatile private var tickerJob: Job? = null
+    private var navJob: Job? = null
     private var modelJob: Job? = null
     private var settingsJob: Job? = null
+
+    /** Serialises operations that touch the backend conversation (hydrate/reset/stream/reload). */
+    private val conversationLock = Mutex()
+
+    /** Which saved thread the backend conversation currently represents. */
+    @Volatile private var backendThreadId: Long? = null
+
+    /** Monotonic token for the active generation; old jobs check it before touching the UI. */
+    @Volatile private var activeGenId = 0L
+    /** Generation token that the user explicitly stopped (so partial/empty replies are not spoken). */
+    @Volatile private var stopGenId = 0L
+    private var genCounter = 0L
     private var nextId = 0L
     private var currentTitle: String? = null
+
+    /** Invalidates in-flight navigation (open/new/delete) operations. */
+    private var navSeq = 0L
 
     init {
         _ui.update { it.copy(voiceAvailable = dictation.isAvailable) }
@@ -170,12 +245,32 @@ class ChatViewModel(
             if (initialSnapshot.activeModelId != active.id || initialSnapshot.modelFormat != active.format) {
                 settings.update(activeModelId = active.id, modelFormat = active.format)
             }
-            loadEngine()
+            val same = agent.isLoaded && agent.loadedModelId == active.id
+            if (same) {
+                // The model already lives in this process (rotation, returning to the app):
+                // skip the expensive reload entirely.
+                _ui.update {
+                    it.copy(
+                        phase = Phase.Ready,
+                        modelBusy = ModelBusy.Idle,
+                        modelProgress = null,
+                        capabilities = agent.capabilities,
+                        contextWindow = agent.contextWindow,
+                        contextUsed = agent.contextUsed,
+                    )
+                }
+                restoreLastThread()
+                loadSettings()
+            } else {
+                loadEngine()
+            }
+        } else {
+            loadSettings()
         }
-        loadSettings()
     }
 
     override fun onCleared() {
+        if (_ui.value.generating) runCatching { agent.stopGeneration() }
         dictation.destroy()
         speaker.shutdown()
         super.onCleared()
@@ -195,6 +290,30 @@ class ChatViewModel(
         )
     }
 
+    private fun buildCatalog(models: List<StoredModel>, active: StoredModel?): List<CatalogModelUi> {
+        val downloading = downloadingCatalogId
+        return ModelCatalog.recommended.map { rec ->
+            val installed = models.firstOrNull { m ->
+                m.format == rec.format && (
+                    m.name.equals(rec.fileName, ignoreCase = true) ||
+                        m.name.equals(rec.name, ignoreCase = true) ||
+                        m.name.equals(rec.fileName.substringBeforeLast('.'), ignoreCase = true)
+                    )
+            }
+            CatalogModelUi(
+                catalogId = rec.id,
+                name = rec.name,
+                description = rec.description,
+                formatLabel = rec.format.label,
+                sizeText = rec.sizeText,
+                tags = rec.tags,
+                installedModelId = installed?.id,
+                active = installed != null && installed.id == active?.id,
+                downloading = downloading == rec.id,
+            )
+        }
+    }
+
     private fun activeModelInfo(active: StoredModel?): String =
         active?.let { "${ModelStore.humanSize(it.sizeBytes)} · ${it.name}" } ?: "No model installed"
 
@@ -203,6 +322,7 @@ class ChatViewModel(
         s: SettingsStore.Snapshot = settings.get(),
         models: List<StoredModel> = store.list(),
         active: StoredModel? = store.resolveActive(s.activeModelId, s.modelFormat),
+        memoryCount: Int = 0,
     ): SettingsUi = SettingsUi(
         temperature = s.temperature,
         topK = s.topK,
@@ -210,6 +330,7 @@ class ChatViewModel(
         customPrompt = s.customPrompt,
         format = active?.format ?: s.modelFormat,
         models = buildModelItems(models, active),
+        catalog = buildCatalog(models, active),
         modelInfo = activeModelInfo(active),
         modelBytes = active?.sizeBytes ?: 0L,
         theme = settings.theme.value,
@@ -220,6 +341,8 @@ class ChatViewModel(
         contextAdjustable = limits.adjustable,
         mmprojName = active?.mmprojFileName,
         speakReplies = s.speakReplies,
+        memoryEnabled = s.memoryEnabled,
+        memoryCount = memoryCount,
     )
 
     /** Updates the model parts of the settings UI immediately after a selection/import. */
@@ -232,6 +355,7 @@ class ChatViewModel(
                 settings = s.copy(
                     format = active?.format ?: s.format,
                     models = buildModelItems(models, active),
+                    catalog = buildCatalog(models, active),
                     modelInfo = activeModelInfo(active),
                     modelBytes = active?.sizeBytes ?: 0L,
                     mmprojName = active?.mmprojFileName,
@@ -250,6 +374,19 @@ class ChatViewModel(
         }
     }
 
+    private fun updateContextFromAgent() {
+        val window = agent.contextWindow
+        val used = agent.contextUsed
+        _ui.update { s ->
+            val w = if (window > 0) window else s.contextWindow
+            if (window <= 0 && used <= 0) s
+            else s.copy(
+                contextWindow = w,
+                contextUsed = if (w > 0) used.coerceIn(0, w) else used.coerceAtLeast(0),
+            )
+        }
+    }
+
     fun loadEngine() {
         _ui.update {
             it.copy(
@@ -262,7 +399,13 @@ class ChatViewModel(
         }
         startModelJob {
             val failure: Throwable? = try {
-                agent.initialize()
+                val snap = settings.get()
+                val activeNow = store.resolveActive(snap.activeModelId, snap.modelFormat)
+                if (agent.isLoaded && activeNow != null && agent.loadedModelId != activeNow.id) {
+                    conversationLock.withLock { agent.reload() }
+                } else {
+                    agent.initialize()
+                }
                 null
             } catch (e: CancellationException) {
                 throw e
@@ -271,6 +414,7 @@ class ChatViewModel(
             }
             currentCoroutineContext().ensureActive()
             if (failure == null) {
+                backendThreadId = null
                 _ui.update {
                     it.copy(
                         phase = Phase.Ready,
@@ -278,6 +422,8 @@ class ChatViewModel(
                         modelProgress = null,
                         generating = false,
                         capabilities = agent.capabilities,
+                        contextWindow = agent.contextWindow.takeIf { w -> w > 0 } ?: it.contextWindow,
+                        contextUsed = agent.contextUsed,
                         pendingImage = null,
                     )
                 }
@@ -308,12 +454,29 @@ class ChatViewModel(
         val current = store.resolveActive(snap.activeModelId, snap.modelFormat)
         if (current?.id == model.id && _ui.value.phase == Phase.Ready) return
         if (current?.id == model.id && _ui.value.phase == Phase.Loading) return
+        if (_ui.value.modelBusy == ModelBusy.Downloading || _ui.value.modelBusy == ModelBusy.Importing) return
 
         settings.update(activeModelId = model.id, modelFormat = model.format)
         applyActiveModelUi(model)
         _ui.update { it.copy(notice = null, error = null) }
-        startModelJob { reloadModel() }
-        loadSettings()
+        if (agent.isLoaded && agent.loadedModelId == model.id) {
+            // Already in memory: no reload needed.
+            _ui.update {
+                it.copy(
+                    phase = Phase.Ready,
+                    modelBusy = ModelBusy.Idle,
+                    modelProgress = null,
+                    capabilities = agent.capabilities,
+                    contextWindow = agent.contextWindow.takeIf { w -> w > 0 } ?: it.contextWindow,
+                    contextUsed = agent.contextUsed,
+                )
+            }
+            loadSettings()
+            hydrateActiveThread()
+        } else {
+            startModelJob { reloadModel() }
+            loadSettings()
+        }
     }
 
     /**
@@ -324,7 +487,14 @@ class ChatViewModel(
     fun chooseAnotherModel() {
         val g = genJob
         genJob = null
-        g?.cancel()
+        tickerJob?.cancel()
+        tickerJob = null
+        activeGenId = 0
+        navSeq++
+        if (g != null) {
+            g.cancel()
+        }
+        speaker.stop()
         _ui.update {
             it.copy(
                 phase = Phase.Loading,
@@ -334,11 +504,14 @@ class ChatViewModel(
                 error = null,
                 notice = null,
                 screen = Screen.Chat,
+                contextUsed = 0,
+                contextWindow = 0,
             )
         }
         startModelJob {
             g?.cancelAndJoin()
-            agent.close()
+            conversationLock.withLock { agent.close() }
+            backendThreadId = null
             currentCoroutineContext().ensureActive()
             _ui.update {
                 it.copy(
@@ -358,6 +531,8 @@ class ChatViewModel(
     }
 
     fun importModel(uri: Uri) {
+        if (_ui.value.modelBusy != ModelBusy.Idle) return
+        downloadingCatalogId = null
         _ui.update { it.copy(modelBusy = ModelBusy.Importing, modelProgress = 0f, error = null, notice = null) }
         startModelJob {
             try {
@@ -371,6 +546,7 @@ class ChatViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
+                downloadingCatalogId = null
                 _ui.update {
                     it.copy(
                         modelBusy = ModelBusy.Idle,
@@ -378,16 +554,49 @@ class ChatViewModel(
                         error = t.message ?: "Could not import the model",
                     )
                 }
+                loadSettings()
             }
         }
     }
 
     fun downloadModel(url: String, format: ModelFormat) {
-        _ui.update { it.copy(modelBusy = ModelBusy.Downloading, modelProgress = 0f, error = null, notice = null) }
+        if (_ui.value.modelBusy != ModelBusy.Idle) return
+        startDownload(url, format, preferredName = null, catalogId = null)
+    }
+
+    /** One-click download of a built-in recommended model. */
+    fun downloadRecommended(catalogId: String) {
+        if (_ui.value.modelBusy != ModelBusy.Idle) return
+        val rec = ModelCatalog.recommended.firstOrNull { it.id == catalogId } ?: return
+        startDownload(rec.url, rec.format, preferredName = rec.fileName, catalogId = rec.id)
+    }
+
+    private fun startDownload(
+        url: String,
+        format: ModelFormat,
+        preferredName: String?,
+        catalogId: String?,
+    ) {
+        downloadingCatalogId = catalogId
+        val snap = settings.get()
+        val models = store.list()
+        val activeModel = store.resolveActive(snap.activeModelId, snap.modelFormat)
+        _ui.update { s ->
+            s.copy(
+                modelBusy = ModelBusy.Downloading,
+                modelProgress = 0f,
+                error = null,
+                notice = null,
+                settings = s.settings?.copy(catalog = buildCatalog(models, activeModel)),
+            )
+        }
         startModelJob {
             try {
-                val model = downloader.download(url, format) { p -> _ui.update { s -> s.copy(modelProgress = p) } }
+                val model = downloader.download(url, format, preferredName) { p ->
+                    _ui.update { s -> s.copy(modelProgress = p) }
+                }
                 currentCoroutineContext().ensureActive()
+                downloadingCatalogId = null
                 settings.update(activeModelId = model.id, modelFormat = model.format)
                 applyActiveModelUi(model)
                 loadSettings()
@@ -395,6 +604,7 @@ class ChatViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
+                downloadingCatalogId = null
                 _ui.update {
                     it.copy(
                         modelBusy = ModelBusy.Idle,
@@ -402,6 +612,7 @@ class ChatViewModel(
                         error = t.message ?: "Could not download the model",
                     )
                 }
+                loadSettings()
             }
         }
     }
@@ -456,29 +667,64 @@ class ChatViewModel(
         val job = modelJob ?: return
         modelJob = null
         job.cancel()
+        downloadingCatalogId = null
         _ui.update { it.copy(modelBusy = ModelBusy.Idle, modelProgress = null) }
         viewModelScope.launch {
             job.join()
-            _ui.update { s ->
-                if (modelJob != null || s.phase != Phase.Loading) s
-                else if (agent.isLoaded) {
-                    s.copy(phase = Phase.Ready, modelBusy = ModelBusy.Idle, modelProgress = null)
+            if (modelJob != null) return@launch
+            val s = _ui.value
+            if (s.phase == Phase.Loading) {
+                val snap = settings.get()
+                val active = store.resolveActive(snap.activeModelId, snap.modelFormat)
+                if (active == null) {
+                    _ui.update {
+                        it.copy(
+                            phase = Phase.NeedsModel,
+                            modelBusy = ModelBusy.Idle,
+                            modelProgress = null,
+                            capabilities = ModelCapabilities.TextOnly,
+                        )
+                    }
+                } else if (agent.isLoaded && agent.loadedModelId == active.id) {
+                    _ui.update {
+                        it.copy(
+                            phase = Phase.Ready,
+                            modelBusy = ModelBusy.Idle,
+                            modelProgress = null,
+                            capabilities = agent.capabilities,
+                            contextWindow = agent.contextWindow.takeIf { w -> w > 0 } ?: it.contextWindow,
+                            contextUsed = agent.contextUsed,
+                        )
+                    }
                 } else {
-                    s.copy(
-                        phase = Phase.Error,
-                        modelBusy = ModelBusy.Idle,
-                        modelProgress = null,
-                        error = s.error ?: "Model loading cancelled",
-                    )
+                    _ui.update {
+                        it.copy(
+                            phase = Phase.Error,
+                            modelBusy = ModelBusy.Idle,
+                            modelProgress = null,
+                            error = it.error ?: "Model loading cancelled",
+                        )
+                    }
                 }
+            } else {
+                _ui.update { it.copy(modelBusy = ModelBusy.Idle, modelProgress = null) }
             }
+            loadSettings()
         }
     }
 
     private suspend fun reloadModel() {
         val g = genJob
         genJob = null
+        tickerJob?.cancel()
+        tickerJob = null
+        activeGenId = 0
+        if (g != null) {
+            agent.stopGeneration()
+            g.cancel()
+        }
         g?.cancelAndJoin()
+        speaker.stop()
         _ui.update {
             it.copy(
                 phase = Phase.Loading,
@@ -490,7 +736,7 @@ class ChatViewModel(
             )
         }
         val failure: Throwable? = try {
-            agent.reload()
+            conversationLock.withLock { agent.reload() }
             null
         } catch (e: CancellationException) {
             throw e
@@ -499,22 +745,45 @@ class ChatViewModel(
         }
         currentCoroutineContext().ensureActive()
         if (failure == null) {
+            backendThreadId = null
+            val threadId = _ui.value.activeThreadId
+            var hydratedId: Long? = null
+            var used = agent.contextUsed
+            val window = agent.contextWindow
+            if (threadId != null) {
+                val rows = withContext(Dispatchers.IO) { history.messagesFor(threadId) }
+                if (rows.isEmpty()) {
+                    backendThreadId = threadId
+                    hydratedId = threadId
+                } else {
+                    val turns = rows.map { ChatTurn(if (it.role == "user") "user" else "assistant", it.text) }
+                    conversationLock.withLock {
+                        if (_ui.value.activeThreadId == threadId && !_ui.value.generating) {
+                            runCatching { agent.hydrate(turns) }
+                            backendThreadId = threadId
+                            hydratedId = threadId
+                            used = agent.contextUsed
+                        }
+                    }
+                }
+            }
             _ui.update {
                 it.copy(
                     phase = Phase.Ready,
                     modelBusy = ModelBusy.Idle,
                     modelProgress = null,
                     notice = "Model ready",
-                    messages = emptyList(),
-                    activeThreadId = null,
-                    modelThreadId = null,
                     generating = false,
                     capabilities = agent.capabilities,
                     pendingImage = null,
                     error = null,
+                    modelThreadId = hydratedId,
+                    contextWindow = window.takeIf { w -> w > 0 } ?: it.contextWindow,
+                    contextUsed = used,
                 )
             }
             loadSettings()
+            if (_ui.value.activeThreadId == null) restoreLastThread() else refreshThreads()
         } else {
             _ui.update {
                 it.copy(
@@ -526,6 +795,29 @@ class ChatViewModel(
                     error = failure.message ?: "Could not load the model",
                     generating = false,
                 )
+            }
+        }
+    }
+
+    /** Hydrates the currently open thread into a freshly loaded conversation. */
+    private fun hydrateActiveThread() {
+        val threadId = _ui.value.activeThreadId ?: return
+        val seq = navSeq
+        viewModelScope.launch {
+            val rows = withContext(Dispatchers.IO) { history.messagesFor(threadId) }
+            conversationLock.withLock {
+                if (seq != navSeq || _ui.value.activeThreadId != threadId || _ui.value.generating) return@withLock
+                if (backendThreadId == threadId) return@withLock
+                val turns = rows.map { ChatTurn(if (it.role == "user") "user" else "assistant", it.text) }
+                if (turns.isNotEmpty()) runCatching { agent.hydrate(turns) } else runCatching { agent.resetConversation() }
+                backendThreadId = threadId
+                _ui.update { s ->
+                    if (s.activeThreadId != threadId) s else s.copy(
+                        modelThreadId = threadId,
+                        contextWindow = agent.contextWindow.takeIf { w -> w > 0 } ?: s.contextWindow,
+                        contextUsed = agent.contextUsed,
+                    )
+                }
             }
         }
     }
@@ -549,7 +841,13 @@ class ChatViewModel(
         val next = store.list().firstOrNull { it.id != target.id }
         val g = genJob
         genJob = null
-        g?.cancel()
+        tickerJob?.cancel()
+        tickerJob = null
+        activeGenId = 0
+        if (g != null) {
+            agent.stopGeneration()
+            g.cancel()
+        }
         _ui.update {
             it.copy(
                 phase = Phase.Loading,
@@ -562,7 +860,8 @@ class ChatViewModel(
         }
         startModelJob {
             g?.cancelAndJoin()
-            agent.close()
+            conversationLock.withLock { agent.close() }
+            backendThreadId = null
             currentCoroutineContext().ensureActive()
             withContext(Dispatchers.IO) { store.delete(target) }
             if (next != null) {
@@ -584,10 +883,13 @@ class ChatViewModel(
                         generating = false,
                         capabilities = ModelCapabilities.TextOnly,
                         pendingImage = null,
+                        contextWindow = 0,
+                        contextUsed = 0,
                         notice = "Model deleted",
                         error = null,
                         settings = it.settings?.copy(
                             models = buildModelItems(all, null),
+                            catalog = buildCatalog(all, null),
                             modelInfo = activeModelInfo(null),
                             modelBytes = 0L,
                             mmprojName = null,
@@ -615,6 +917,48 @@ class ChatViewModel(
         settings.update(speakReplies = enabled)
         if (!enabled) speaker.stop()
         loadSettings()
+    }
+
+    /** Reads a single assistant reply aloud (or stops if it is already speaking). */
+    fun toggleSpeak(messageId: Long) {
+        val msg = _ui.value.messages.firstOrNull { it.id == messageId } ?: return
+        if (msg.role != Role.Agent || msg.text.isBlank() || msg.streaming) return
+        if (_ui.value.speakingMessageId == messageId) {
+            speaker.stop()
+        } else {
+            speaker.speak(msg.text, messageId.toString())
+        }
+    }
+
+    // ---- Persistent memory -------------------------------------------------
+
+    fun setMemoryEnabled(enabled: Boolean) {
+        settings.update(memoryEnabled = enabled)
+        loadSettings()
+    }
+
+    fun clearMemories() {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { memory.clear() }
+            loadSettings()
+            postNotice("Remembered facts cleared")
+        }
+    }
+
+    /** Retrieves relevant remembered facts for [prompt] and stores new durable ones. */
+    private suspend fun prepareMemory(prompt: String): String {
+        if (!settings.get().memoryEnabled) return ""
+        return try {
+            val ctx = memory.contextFor(prompt)
+            memory.remember(prompt)
+            val count = memory.count()
+            _ui.update { s -> s.settings?.let { st -> s.copy(settings = st.copy(memoryCount = count)) } ?: s }
+            ctx
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            ""
+        }
     }
 
     // ---- Voice --------------------------------------------------------------
@@ -702,168 +1046,670 @@ class ChatViewModel(
 
     // ---- Chat -------------------------------------------------------------
 
+    /** Immediately stops native generation and cancels the collecting job. */
+    private fun cancelGeneration() {
+        tickerJob?.cancel()
+        tickerJob = null
+        val job = genJob
+        if (job != null) {
+            agent.stopGeneration()
+            job.cancel()
+        }
+    }
+
     fun send(text: String) {
         val typed = text.trim()
+        val initial = _ui.value
+        val initialImage = initial.pendingImage
+        if ((typed.isEmpty() && initialImage == null) || initial.generating || initial.phase != Phase.Ready) return
+        // A navigation (open thread / new chat / restore) may still be loading rows.
+        // Wait for it to settle so the message lands in the right conversation.
+        val pendingNav = navJob
+        if (pendingNav?.isActive == true) {
+            viewModelScope.launch {
+                pendingNav.join()
+                send(text)
+            }
+            return
+        }
         val state = _ui.value
+        if (state.generating || state.phase != Phase.Ready) return
         val image = state.pendingImage
-        if ((typed.isEmpty() && image == null) || state.generating || state.phase != Phase.Ready) return
-        if (state.activeThreadId != state.modelThreadId) return // older thread, read-only
+        if (typed.isEmpty() && image == null) return
 
         val prompt = typed.ifBlank { "What is in this image?" }
+        val priorTurns = state.messages.mapNotNull { it.toTurn() }
+        val existingThreadId = state.activeThreadId
+        val userUiId = nextId
         val replyId = nextId + 1
+        nextId += 2
+
+        val now = System.currentTimeMillis()
+        val userMsg = ChatMessage(userUiId, Role.User, prompt, imagePath = image, timestamp = now)
+        val replyMsg = ChatMessage(
+            replyId,
+            Role.Agent,
+            "",
+            streaming = true,
+            timestamp = now,
+            activity = "Thinking…",
+        )
         _ui.update {
             it.copy(
-                messages = it.messages +
-                    ChatMessage(nextId, Role.User, prompt, imagePath = image) +
-                    ChatMessage(replyId, Role.Agent, "", streaming = true),
+                messages = it.messages + userMsg + replyMsg,
                 generating = true,
                 pendingImage = null,
                 screen = Screen.Chat,
+                error = null,
             )
         }
-        nextId += 2
 
-        genJob = viewModelScope.launch {
-            val threadId = withContext(Dispatchers.IO) {
-                var id = _ui.value.modelThreadId
-                if (id == null) {
-                    val now = System.currentTimeMillis()
-                    val title = prompt.take(40).ifBlank { "New chat" }
-                    id = history.insertThread(ThreadEntity(title = title, createdAt = now, updatedAt = now))
-                    currentTitle = title
-                    settings.update(lastThreadId = id)
-                    _ui.update { s -> s.copy(modelThreadId = id, activeThreadId = id) }
-                }
-                history.insertMessage(
-                    MessageEntity(
-                        threadId = id,
-                        role = "user",
-                        text = prompt,
-                        createdAt = System.currentTimeMillis(),
-                        imagePath = image,
-                    )
-                )
-                history.touchThread(id, currentTitle ?: prompt.take(40), System.currentTimeMillis())
-                id
-            }
-
-            val sb = StringBuilder()
-            var lastPublish = 0L
+        val token = ++genCounter
+        activeGenId = token
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            var threadId = existingThreadId ?: -1L
             try {
-                agent.stream(ChatRequest(prompt, image)).collect { chunk ->
-                    sb.append(chunk)
-                    val now = android.os.SystemClock.uptimeMillis()
-                    if (now - lastPublish >= 50) {
-                        lastPublish = now
-                        publish(replyId, sb.toString(), streaming = true)
+                val persisted = withContext(Dispatchers.IO) {
+                    var id = threadId
+                    if (id <= 0L) {
+                        val t = System.currentTimeMillis()
+                        val title = prompt.take(40).ifBlank { "New chat" }
+                        id = history.insertThread(ThreadEntity(title = title, createdAt = t, updatedAt = t))
+                        currentTitle = title
+                        settings.update(lastThreadId = id)
+                    }
+                    val ts = System.currentTimeMillis()
+                    val userDb = history.insertMessage(
+                        MessageEntity(
+                            threadId = id,
+                            role = "user",
+                            text = prompt,
+                            createdAt = ts,
+                            imagePath = image,
+                        )
+                    )
+                    history.touchThreadTime(id, ts)
+                    id to userDb
+                }
+                threadId = persisted.first
+                val userDbId = persisted.second
+                currentCoroutineContext().ensureActive()
+                if (activeGenId == token) {
+                    _ui.update { s ->
+                        if (activeGenId != token) s
+                        else s.copy(
+                            activeThreadId = threadId,
+                            messages = s.messages.map { m ->
+                                if (m.id == userUiId) m.copy(dbId = userDbId) else m
+                            },
+                        )
                     }
                 }
-                val finalText = sb.toString().ifBlank { "(no response)" }
-                publish(replyId, finalText, streaming = false)
-                persistAgentMessage(threadId, finalText)
-                if (settings.get().speakReplies && finalText != "(no response)") speaker.speak(finalText)
+
+                val extra = withContext(Dispatchers.IO) { prepareMemory(prompt) }
+                currentCoroutineContext().ensureActive()
+
+                conversationLock.withLock {
+                    if (activeGenId != token) return@withLock
+                    if (backendThreadId != threadId) {
+                        agent.hydrate(priorTurns)
+                        backendThreadId = threadId
+                    }
+                    if (activeGenId == token) {
+                        _ui.update { s -> if (activeGenId == token) s.copy(modelThreadId = threadId) else s }
+                    }
+                    generateReply(threadId, replyId, prompt, image, extra, token)
+                }
             } catch (e: CancellationException) {
-                val partial = sb.toString()
-                if (partial.isNotBlank()) persistAgentMessage(threadId, partial)
-                publish(replyId, partial.ifBlank { "(stopped)" }, streaming = false)
                 throw e
             } catch (t: Throwable) {
-                publish(replyId, "Error: ${t.message}", streaming = false)
+                if (activeGenId == token) publishError(replyId, t.message ?: "unknown error", token)
             } finally {
-                _ui.update { it.copy(generating = false) }
+                if (activeGenId == token) {
+                    genJob = null
+                    _ui.update { it.copy(generating = false) }
+                    updateContextFromAgent()
+                    refreshThreads()
+                }
+            }
+        }
+        genJob = job
+        job.start()
+    }
+
+    /** Edits a previously sent user message and regenerates the reply from that point. */
+    fun editMessage(messageId: Long, newText: String) {
+        val text = newText.trim()
+        val state = _ui.value
+        if (text.isEmpty() || state.phase != Phase.Ready) return
+        val index = state.messages.indexOfFirst { it.id == messageId }
+        if (index < 0) return
+        val original = state.messages[index]
+        if (original.role != Role.User) return
+        if (text == original.text) return
+
+        val oldGen = genJob
+        if (state.generating || oldGen != null) {
+            tickerJob?.cancel()
+            tickerJob = null
+            if (oldGen != null) {
+                agent.stopGeneration()
+                oldGen.cancel()
+            }
+        }
+        speaker.stop()
+        ++navSeq
+        activeGenId = 0
+
+        val threadId = state.activeThreadId
+        val priorMessages = state.messages.take(index)
+        val priorTurns = priorMessages.mapNotNull { it.toTurn() }
+        val replyId = nextId++
+        val token = ++genCounter
+        activeGenId = token
+        val now = System.currentTimeMillis()
+        val edited = original.copy(text = text, timestamp = now, streaming = false)
+        val reply = ChatMessage(
+            replyId,
+            Role.Agent,
+            "",
+            streaming = true,
+            timestamp = now,
+            activity = "Thinking…",
+        )
+        _ui.update { s ->
+            s.copy(
+                messages = priorMessages + edited + reply,
+                generating = true,
+                pendingImage = null,
+                screen = Screen.Chat,
+                error = null,
+            )
+        }
+
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                oldGen?.join()
+                val dbId = original.dbId
+                if (threadId != null && dbId != null) {
+                    withContext(Dispatchers.IO) {
+                        history.updateMessageText(dbId, text)
+                        history.deleteMessagesAfter(threadId, dbId)
+                        if (index == 0) {
+                            val title = text.take(40).ifBlank { "New chat" }
+                            currentTitle = title
+                            history.touchThread(threadId, title, System.currentTimeMillis())
+                        }
+                    }
+                }
+                val extra = withContext(Dispatchers.IO) { prepareMemory(text) }
+                currentCoroutineContext().ensureActive()
+                conversationLock.withLock {
+                    if (activeGenId != token) return@withLock
+                    runCatching { agent.hydrate(priorTurns) }
+                    backendThreadId = threadId
+                    if (activeGenId == token) {
+                        _ui.update { s ->
+                            if (activeGenId != token) s
+                            else s.copy(
+                                modelThreadId = threadId,
+                                contextWindow = agent.contextWindow.takeIf { w -> w > 0 } ?: s.contextWindow,
+                                contextUsed = agent.contextUsed,
+                            )
+                        }
+                    }
+                    generateReply(threadId ?: -1L, replyId, text, original.imagePath, extra, token)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                if (activeGenId == token) publishError(replyId, t.message ?: "unknown error", token)
+            } finally {
+                if (activeGenId == token) {
+                    genJob = null
+                    _ui.update { it.copy(generating = false) }
+                    updateContextFromAgent()
+                    refreshThreads()
+                }
+            }
+        }
+        genJob = job
+        job.start()
+    }
+
+    /**
+     * Streams [prompt] into [replyId] and updates its live activity, stats and
+     * the context meter. Must be called while holding [conversationLock].
+     */
+    private suspend fun generateReply(
+        threadId: Long,
+        replyId: Long,
+        prompt: String,
+        image: String?,
+        extraContext: String,
+        token: Long,
+    ) {
+        val started = SystemClock.elapsedRealtime()
+        val baseUsed = agent.contextUsed
+        val window = agent.contextWindow.coerceAtLeast(1)
+        startTicker(replyId, token)
+
+        val sb = StringBuilder()
+        var lastPublish = 0L
+        var finalized = false
+        try {
+            agent.stream(ChatRequest(prompt, image, extraContext)).collect { chunk ->
+                if (activeGenId != token) throw CancellationException("superseded")
+                sb.append(chunk)
+                val now = SystemClock.uptimeMillis()
+                if (now - lastPublish >= 50) {
+                    lastPublish = now
+                    val approxOut = estimateTokens(sb.length)
+                    updateMessage(replyId, token) {
+                        it.copy(text = sb.toString(), streaming = true, activity = "Generating…")
+                    }
+                    _ui.update { s ->
+                        if (activeGenId != token) s
+                        else s.copy(contextUsed = (baseUsed + approxOut).coerceIn(0, window))
+                    }
+                }
+            }
+            if (stopGenId == token) {
+                finalized = true
+                finishStopped(threadId, replyId, sb.toString(), token, started)
+                return
+            }
+            finalized = true
+            // Finish under NonCancellable: a Stop arriving while the final reply
+            // is being persisted must not leave the bubble spinning or save the
+            // reply twice.
+            withContext(NonCancellable) {
+                val finalText = sb.toString().ifBlank { "(no response)" }
+                val duration = (SystemClock.elapsedRealtime() - started).coerceAtLeast(1)
+                val usage = agent.lastUsage
+                val outputTokens = usage?.outputTokens?.takeIf { it > 0 } ?: estimateTokens(finalText.length)
+                val inputTokens = usage?.inputTokens ?: 0
+                val tps = outputTokens * 1000f / duration
+                val stats = MessageStats(inputTokens, outputTokens, duration, tps)
+                val persistedId = persistAssistant(threadId, finalText, stats)
+                refreshThreads()
+                if (activeGenId == token) {
+                    updateMessage(replyId, token) {
+                        it.copy(
+                            text = finalText,
+                            streaming = false,
+                            activity = null,
+                            timestamp = System.currentTimeMillis(),
+                            inputTokens = inputTokens,
+                            outputTokens = outputTokens,
+                            durationMs = duration,
+                            tokensPerSec = tps,
+                            dbId = persistedId,
+                        )
+                    }
+                    updateContextFromAgent()
+                    if (settings.get().speakReplies && finalText != "(no response)" && stopGenId != token) {
+                        speaker.speak(finalText, replyId.toString())
+                    }
+                }
+            }
+        } catch (e: CancellationException) {
+            if (!finalized) finishStopped(threadId, replyId, sb.toString(), token, started)
+            throw e
+        } catch (t: Throwable) {
+            if (activeGenId == token) publishError(replyId, t.message ?: "generation failed", token)
+        } finally {
+            tickerJob?.cancel()
+            tickerJob = null
+        }
+    }
+
+    /**
+     * Records whatever was generated before Stop (or a screen/navigation
+     * cancellation). Runs entirely under [NonCancellable] because the calling
+     * job is already cancelled, so the partial reply is still saved and the UI
+     * message is still marked as stopped instead of spinning forever.
+     */
+    private suspend fun finishStopped(
+        threadId: Long,
+        replyId: Long,
+        generated: String,
+        token: Long,
+        started: Long,
+    ) = withContext(NonCancellable) {
+        val partial = generated.trim()
+        val duration = (SystemClock.elapsedRealtime() - started).coerceAtLeast(1)
+        // Give the backend a brief moment to publish usage after native stop.
+        delay(120)
+        val usage = agent.lastUsage
+        val outputTokens = usage?.outputTokens?.takeIf { it > 0 } ?: estimateTokens(partial.length)
+        val inputTokens = usage?.inputTokens ?: 0
+        val tps = outputTokens * 1000f / duration
+        val stats = MessageStats(inputTokens, outputTokens, duration, tps)
+        if (partial.isNotEmpty()) {
+            val persistedId = persistAssistant(threadId, partial, stats)
+            refreshThreads()
+            if (activeGenId == token) {
+                updateMessage(replyId, token) {
+                    it.copy(
+                        text = partial,
+                        streaming = false,
+                        activity = null,
+                        timestamp = System.currentTimeMillis(),
+                        inputTokens = inputTokens,
+                        outputTokens = outputTokens,
+                        durationMs = duration,
+                        tokensPerSec = tps,
+                        dbId = persistedId,
+                    )
+                }
+            }
+        } else if (activeGenId == token) {
+            updateMessage(replyId, token) {
+                it.copy(
+                    text = "(stopped)",
+                    streaming = false,
+                    activity = null,
+                    timestamp = System.currentTimeMillis(),
+                )
+            }
+        }
+        if (activeGenId == token) updateContextFromAgent()
+    }
+
+    private fun startTicker(replyId: Long, token: Long) {
+        tickerJob?.cancel()
+        tickerJob = viewModelScope.launch {
+            val stages = listOf("Thinking…", "Analyzing…", "Processing…", "Building…", "Generating…")
+            var idx = 0
+            while (isActive && activeGenId == token) {
+                delay(1000)
+                if (activeGenId != token) break
+                val msg = _ui.value.messages.firstOrNull { it.id == replyId } ?: break
+                if (!msg.streaming || msg.text.isNotEmpty()) break
+                idx = (idx + 1).coerceAtMost(stages.lastIndex)
+                updateMessage(replyId, token) { m ->
+                    if (m.streaming && m.text.isEmpty()) m.copy(activity = stages[idx]) else m
+                }
             }
         }
     }
 
-    private fun persistAgentMessage(threadId: Long, text: String) = viewModelScope.launch(Dispatchers.IO) {
-        history.insertMessage(MessageEntity(threadId = threadId, role = "agent", text = text, createdAt = System.currentTimeMillis()))
-        history.touchThread(threadId, currentTitle ?: text.take(40), System.currentTimeMillis())
-        refreshThreads()
+    private data class MessageStats(
+        val inputTokens: Int,
+        val outputTokens: Int,
+        val durationMs: Long,
+        val tokensPerSec: Float,
+    )
+
+    /**
+     * Persists an assistant reply with its stats. Non-cancellable so a Stop
+     * racing with persistence can never insert the same reply twice or abort
+     * halfway.
+     */
+    private suspend fun persistAssistant(threadId: Long, text: String, stats: MessageStats): Long? =
+        withContext(NonCancellable + Dispatchers.IO) {
+            if (threadId <= 0L) return@withContext null
+            runCatching {
+                val now = System.currentTimeMillis()
+                val id = history.insertMessage(
+                    MessageEntity(
+                        threadId = threadId,
+                        role = "agent",
+                        text = text,
+                        createdAt = now,
+                        inputTokens = stats.inputTokens,
+                        outputTokens = stats.outputTokens,
+                        durationMs = stats.durationMs,
+                        tokensPerSec = stats.tokensPerSec,
+                    )
+                )
+                history.touchThreadTime(threadId, now)
+                id
+            }.getOrNull()
+        }
+
+    private fun publishError(replyId: Long, message: String, token: Long) {
+        updateMessage(replyId, token) {
+            it.copy(
+                text = "Error: $message",
+                streaming = false,
+                activity = null,
+                timestamp = System.currentTimeMillis(),
+            )
+        }
     }
 
+    private fun updateMessage(messageId: Long, token: Long, transform: (ChatMessage) -> ChatMessage) {
+        _ui.update { s ->
+            if (activeGenId != token) return@update s
+            val idx = s.messages.indexOfFirst { it.id == messageId }
+            if (idx < 0) return@update s
+            val updated = transform(s.messages[idx])
+            s.copy(messages = s.messages.toMutableList().also { it[idx] = updated })
+        }
+    }
+
+    /** Stops generation immediately with a single tap. */
     fun stop() {
         speaker.stop()
-        genJob?.cancel()
+        tickerJob?.cancel()
+        tickerJob = null
+        val job = genJob ?: return
+        stopGenId = activeGenId
+        // Wake the native engine first (never waits on locks).
+        agent.stopGeneration()
+        job.cancel()
     }
 
     fun newChat() {
         speaker.stop()
-        genJob?.cancel()
-        viewModelScope.launch {
-            genJob?.cancelAndJoin()
-            agent.resetConversation()
-            settings.update(lastThreadId = -1L)
-            currentTitle = null
-            _ui.update {
-                it.copy(
-                    messages = emptyList(),
-                    generating = false,
-                    activeThreadId = null,
-                    modelThreadId = null,
-                    pendingImage = null,
-                    screen = Screen.Chat,
-                )
+        cancelGeneration()
+        val oldJob = genJob
+        genJob = null
+        activeGenId = 0
+        val seq = ++navSeq
+        settings.update(lastThreadId = -1L)
+        currentTitle = null
+        _ui.update { s ->
+            s.copy(
+                messages = emptyList(),
+                generating = false,
+                activeThreadId = null,
+                modelThreadId = null,
+                pendingImage = null,
+                screen = Screen.Chat,
+                contextUsed = 0,
+                error = null,
+            )
+        }
+        navJob = viewModelScope.launch {
+            oldJob?.join()
+            if (seq != navSeq) return@launch
+            conversationLock.withLock {
+                // If the user already sent something (or opened a thread) while
+                // this reset was queued, leave the newer conversation alone.
+                if (seq != navSeq || _ui.value.generating || _ui.value.activeThreadId != null) return@withLock
+                runCatching { agent.resetConversation() }
+                backendThreadId = null
+                _ui.update { s ->
+                    if (seq != navSeq) s else s.copy(
+                        modelThreadId = null,
+                        contextWindow = agent.contextWindow.takeIf { w -> w > 0 } ?: s.contextWindow,
+                        contextUsed = 0,
+                    )
+                }
             }
             refreshThreads()
         }
     }
 
     fun openThread(id: Long) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val rows = history.messagesFor(id)
-            currentTitle = history.listThreads().firstOrNull { it.id == id }?.title
-            val messages = rows.map {
-                ChatMessage(
-                    id = it.id,
-                    role = if (it.role == "user") Role.User else Role.Agent,
-                    text = it.text,
-                    imagePath = it.imagePath,
+        val state = _ui.value
+        if (id == state.activeThreadId && id == backendThreadId && !state.generating) {
+            _ui.update { it.copy(screen = Screen.Chat) }
+            return
+        }
+        speaker.stop()
+        cancelGeneration()
+        val oldJob = genJob
+        genJob = null
+        activeGenId = 0
+        val seq = ++navSeq
+        navJob = viewModelScope.launch {
+            oldJob?.join()
+            val rows = withContext(Dispatchers.IO) { history.messagesFor(id) }
+            val title = withContext(Dispatchers.IO) { history.listThreads().firstOrNull { it.id == id }?.title }
+            if (seq != navSeq) return@launch
+            if (rows.isEmpty() && title == null) return@launch
+            currentTitle = title
+            nextId = ((rows.maxOfOrNull { it.id } ?: 0L) + 1L).coerceAtLeast(1L)
+            _ui.update { s ->
+                if (seq != navSeq) s else s.copy(
+                    messages = rows.map { it.toChatMessage() },
+                    activeThreadId = id,
+                    modelThreadId = if (backendThreadId == id) id else null,
+                    generating = false,
+                    pendingImage = null,
+                    screen = Screen.Chat,
+                    error = null,
                 )
             }
-            _ui.update {
-                it.copy(
-                    messages = messages,
-                    activeThreadId = id,
-                    screen = Screen.Chat,
-                )
+            settings.update(lastThreadId = id)
+            val turns = rows.map { ChatTurn(if (it.role == "user") "user" else "assistant", it.text) }
+            conversationLock.withLock {
+                if (seq != navSeq) return@withLock
+                if (backendThreadId == id || _ui.value.generating) return@withLock
+                runCatching { agent.hydrate(turns) }
+                backendThreadId = id
+                if (seq == navSeq) {
+                    _ui.update { s ->
+                        if (seq != navSeq) s else s.copy(
+                            modelThreadId = id,
+                            contextWindow = agent.contextWindow.takeIf { w -> w > 0 } ?: s.contextWindow,
+                            contextUsed = agent.contextUsed,
+                        )
+                    }
+                }
             }
         }
     }
 
     fun deleteThread(id: Long) {
-        viewModelScope.launch(Dispatchers.IO) {
-            history.deleteMessagesFor(id)
-            history.deleteThread(id)
-            if (settings.get().lastThreadId == id) settings.update(lastThreadId = -1L)
-            val clearUi = _ui.value.activeThreadId == id || _ui.value.modelThreadId == id
-            if (clearUi) {
-                _ui.update { it.copy(messages = emptyList(), activeThreadId = null, modelThreadId = null) }
+        val state = _ui.value
+        val isActive = state.activeThreadId == id || backendThreadId == id
+        if (isActive) {
+            speaker.stop()
+            cancelGeneration()
+            val oldJob = genJob
+            genJob = null
+            activeGenId = 0
+            val seq = ++navSeq
+            settings.update(lastThreadId = -1L)
+            currentTitle = null
+            _ui.update { s ->
+                s.copy(
+                    messages = emptyList(),
+                    activeThreadId = null,
+                    modelThreadId = null,
+                    generating = false,
+                    contextUsed = 0,
+                )
             }
-            refreshThreads()
+            viewModelScope.launch {
+                oldJob?.join()
+                conversationLock.withLock {
+                    if (seq == navSeq && !_ui.value.generating && _ui.value.activeThreadId == null) {
+                        runCatching { agent.resetConversation() }
+                        backendThreadId = null
+                    }
+                }
+                withContext(Dispatchers.IO) {
+                    history.deleteMessagesFor(id)
+                    history.deleteThread(id)
+                }
+                refreshThreads()
+            }
+        } else {
+            viewModelScope.launch(Dispatchers.IO) {
+                history.deleteMessagesFor(id)
+                history.deleteThread(id)
+                if (settings.get().lastThreadId == id) settings.update(lastThreadId = -1L)
+                refreshThreads()
+            }
         }
     }
 
     /**
-     * Loads the history list but deliberately does NOT reopen the last thread:
-     * the model conversation starts empty on every launch, so a restored thread
-     * would be read-only. Landing on a fresh chat matches assistant apps and
-     * never silently loses context. Past threads stay one tap away in the drawer.
+     * Loads saved threads and reopens the last conversation if the user had one,
+     * hydrating the model so it can be continued right where they left off.
      */
-    private fun restoreLastThread() = viewModelScope.launch(Dispatchers.IO) {
-        val rows = history.listThreads()
-        _ui.update { s -> s.copy(threads = rows.map { ThreadUi(it.id, it.title, it.updatedAt) }) }
+    private fun restoreLastThread() {
+        val seq = navSeq
+        navJob = viewModelScope.launch {
+            val rows = withContext(Dispatchers.IO) { history.listThreads() }
+            if (seq != navSeq) return@launch
+            _ui.update { s -> s.copy(threads = rows.map { ThreadUi(it.id, it.title, it.updatedAt) }) }
+            val lastId = settings.get().lastThreadId
+            val target = rows.firstOrNull { it.id == lastId } ?: return@launch
+            val msgs = withContext(Dispatchers.IO) { history.messagesFor(target.id) }
+            if (seq != navSeq) return@launch
+            if (msgs.isEmpty()) return@launch
+            if (_ui.value.activeThreadId != null || _ui.value.generating) return@launch
+            currentTitle = target.title
+            nextId = ((msgs.maxOfOrNull { it.id } ?: 0L) + 1L).coerceAtLeast(1L)
+            _ui.update { s ->
+                if (seq != navSeq || s.activeThreadId != null || s.generating) s else s.copy(
+                    messages = msgs.map { it.toChatMessage() },
+                    activeThreadId = target.id,
+                    modelThreadId = if (backendThreadId == target.id) target.id else null,
+                    screen = Screen.Chat,
+                )
+            }
+            val turns = msgs.map { ChatTurn(if (it.role == "user") "user" else "assistant", it.text) }
+            conversationLock.withLock {
+                if (seq != navSeq) return@withLock
+                if (_ui.value.activeThreadId != target.id || _ui.value.generating) return@withLock
+                if (backendThreadId == target.id) return@withLock
+                runCatching { agent.hydrate(turns) }
+                backendThreadId = target.id
+                _ui.update { s ->
+                    if (seq != navSeq || s.activeThreadId != target.id) s else s.copy(
+                        modelThreadId = target.id,
+                        contextWindow = agent.contextWindow.takeIf { w -> w > 0 } ?: s.contextWindow,
+                        contextUsed = agent.contextUsed,
+                    )
+                }
+            }
+        }
     }
 
-    private fun refreshThreads() = viewModelScope.launch(Dispatchers.IO) {
-        val rows = history.listThreads()
-        _ui.update { s -> s.copy(threads = rows.map { ThreadUi(it.id, it.title, it.updatedAt) }) }
+    private fun refreshThreads() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val rows = history.listThreads()
+            _ui.update { s -> s.copy(threads = rows.map { ThreadUi(it.id, it.title, it.updatedAt) }) }
+        }
     }
 
-    private fun publish(id: Long, text: String, streaming: Boolean) = _ui.update { s ->
-        val last = s.messages.lastOrNull()
-        if (last == null || last.id != id) s
-        else s.copy(messages = s.messages.dropLast(1) + last.copy(text = text, streaming = streaming))
+    private fun MessageEntity.toChatMessage(): ChatMessage = ChatMessage(
+        id = id,
+        role = if (role == "user") Role.User else Role.Agent,
+        text = text,
+        imagePath = imagePath,
+        timestamp = createdAt,
+        inputTokens = inputTokens,
+        outputTokens = outputTokens,
+        durationMs = durationMs,
+        tokensPerSec = tokensPerSec,
+        dbId = id,
+    )
+
+    private fun ChatMessage.toTurn(): ChatTurn? {
+        if (streaming || text.isBlank()) return null
+        return ChatTurn(if (role == Role.User) "user" else "assistant", text)
     }
+
+    private fun estimateTokens(chars: Int): Int = if (chars <= 0) 0 else (chars + 3) / 4
 
     // ---- Notes ------------------------------------------------------------
 
@@ -894,7 +1740,8 @@ class ChatViewModel(
                 }
                 val limits = active?.let { ModelLimits.forFile(it.format, store.fileFor(it)) }
                     ?: ModelLimits.Default
-                limits to buildSettingsUi(limits, effective, models, active)
+                val memoryCount = runCatching { memory.count() }.getOrDefault(0)
+                limits to buildSettingsUi(limits, effective, models, active, memoryCount = memoryCount)
             }
             modelLimits = loaded.first
             _ui.update { it.copy(settings = loaded.second) }
@@ -919,7 +1766,7 @@ class ChatViewModel(
         } else {
             viewModelScope.launch {
                 try {
-                    agent.applySettings()
+                    conversationLock.withLock { agent.applySettings() }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Throwable) {
@@ -936,12 +1783,12 @@ class ChatViewModel(
     }
 
     fun clearHistory() {
+        newChat()
         viewModelScope.launch(Dispatchers.IO) {
             history.clearMessages()
             history.clearThreads()
             refreshThreads()
         }
-        newChat()
     }
 
     companion object {
@@ -955,6 +1802,7 @@ class ChatViewModel(
                     settings = app.container.settingsStore,
                     history = app.container.historyDao,
                     notes = app.container.noteDao,
+                    memory = app.container.memory,
                     context = app,
                 )
             }

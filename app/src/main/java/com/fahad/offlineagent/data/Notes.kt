@@ -36,10 +36,15 @@ interface NoteDao {
     fun deleteById(id: Long)
 }
 
-@Database(entities = [NoteEntity::class, ThreadEntity::class, MessageEntity::class], version = 3, exportSchema = false)
+@Database(
+    entities = [NoteEntity::class, ThreadEntity::class, MessageEntity::class, MemoryEntity::class],
+    version = 4,
+    exportSchema = false,
+)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun noteDao(): NoteDao
     abstract fun historyDao(): HistoryDao
+    abstract fun memoryDao(): MemoryDao
 }
 
 /** v1 (notes only) -> v2 (notes + chat threads/messages). */
@@ -70,5 +75,21 @@ val MIGRATION_1_2 = object : Migration(1, 2) {
 val MIGRATION_2_3 = object : Migration(2, 3) {
     override fun migrate(db: SupportSQLiteDatabase) {
         db.execSQL("ALTER TABLE `messages` ADD COLUMN `imagePath` TEXT")
+    }
+}
+
+/** v3 -> v4: per-reply token statistics + persistent cross-chat memories. */
+val MIGRATION_3_4 = object : Migration(3, 4) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE `messages` ADD COLUMN `inputTokens` INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE `messages` ADD COLUMN `outputTokens` INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE `messages` ADD COLUMN `durationMs` INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE `messages` ADD COLUMN `tokensPerSec` REAL NOT NULL DEFAULT 0")
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `memories` (" +
+                "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                "`text` TEXT NOT NULL, " +
+                "`createdAt` INTEGER NOT NULL)"
+        )
     }
 }

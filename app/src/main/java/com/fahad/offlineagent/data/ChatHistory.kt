@@ -1,5 +1,6 @@
 package com.fahad.offlineagent.data
 
+import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Entity
 import androidx.room.Index
@@ -32,6 +33,11 @@ data class MessageEntity(
     val createdAt: Long,
     /** Optional image the user attached to this message (absolute file path). */
     val imagePath: String? = null,
+    /** Token usage / speed statistics of an assistant reply. */
+    @ColumnInfo(defaultValue = "0") val inputTokens: Int = 0,
+    @ColumnInfo(defaultValue = "0") val outputTokens: Int = 0,
+    @ColumnInfo(defaultValue = "0") val durationMs: Long = 0,
+    @ColumnInfo(defaultValue = "0") val tokensPerSec: Float = 0f,
 )
 
 @Dao
@@ -46,11 +52,23 @@ interface HistoryDao {
     @Query("SELECT * FROM threads ORDER BY updatedAt DESC")
     fun listThreads(): List<ThreadEntity>
 
-    @Query("SELECT * FROM messages WHERE threadId = :threadId ORDER BY createdAt ASC")
+    @Query("SELECT * FROM messages WHERE threadId = :threadId ORDER BY createdAt ASC, id ASC")
     fun messagesFor(threadId: Long): List<MessageEntity>
 
     @Query("UPDATE threads SET title = :title, updatedAt = :updatedAt WHERE id = :id")
     fun touchThread(id: Long, title: String, updatedAt: Long)
+
+    @Query("UPDATE threads SET updatedAt = :updatedAt WHERE id = :id")
+    fun touchThreadTime(id: Long, updatedAt: Long)
+
+    @Query("UPDATE messages SET text = :text WHERE id = :id")
+    fun updateMessageText(id: Long, text: String)
+
+    @Query("DELETE FROM messages WHERE threadId = :threadId AND id > :id")
+    fun deleteMessagesAfter(threadId: Long, id: Long)
+
+    @Query("DELETE FROM messages WHERE id = :id")
+    fun deleteMessage(id: Long)
 
     @Query("DELETE FROM threads WHERE id = :id")
     fun deleteThread(id: Long)
