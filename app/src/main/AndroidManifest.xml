@@ -2,8 +2,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!-- Inference is local. INTERNET is used by the optional model download in
-         Settings and by the web_search tool (queries go to DuckDuckGo only when
-         the model calls that tool). -->
+         Settings and by web search (queries go to DuckDuckGo when the app
+         pre-searches or the model calls the web_search tool). -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />

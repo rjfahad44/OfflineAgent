@@ -4,9 +4,13 @@ import android.content.Context
 import com.fahad.offlineagent.data.ModelFormat
 import com.fahad.offlineagent.data.ModelStore
 import com.fahad.offlineagent.data.SettingsStore
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 /**
  * Process-wide model facade. Picks the backend for the active model's
@@ -24,6 +28,7 @@ class AgentEngine(
 ) {
     private val appContext = context.applicationContext
     private val lock = Mutex()
+    private val webSearch = WebSearchClient(appContext)
     @Volatile
     private var backend: ChatBackend? = null
 
@@ -67,7 +72,7 @@ class AgentEngine(
         }
         val b: ChatBackend = when (model.format) {
             ModelFormat.LiteRtLm -> LiteRtBackend(appContext, store, tools, settings, model)
-            ModelFormat.Gguf -> GgufBackend(store, tools, settings, model)
+            ModelFormat.Gguf -> GgufBackend(appContext, store, tools, settings, model)
         }
         try {
             b.load()
@@ -94,14 +99,43 @@ class AgentEngine(
     /**
      * Streams the reply. Cancelling the collector stops generation.
      *
-     * The user's message is recorded on [AgentTools] first so any tool the model
-     * decides to call is validated against what the user actually asked for.
+     * Before generation starts, the app deterministically checks whether the
+     * message needs live web information. If so, and the phone is online, it
+     * runs `web_search` itself and appends the results to the prompt: small
+     * models often skip tool calls, so this makes fresh information reliable.
+     * The user's message is recorded on [AgentTools] first so any other tool
+     * the model decides to call is validated against what the user actually
+     * asked for.
      */
     fun stream(request: ChatRequest): Flow<StreamEvent> {
         val b = checkNotNull(backend) { "Engine not initialized" }
-        tools.beginRequest(request.text)
-        return b.stream(request)
+        return flow {
+            var effective = request
+            var preFetched = false
+            if (WebSearchIntent.shouldSearch(request.text) && NetworkStatus.isOnline(appContext)) {
+                emit(StreamEvent.ToolStarted(PRE_SEARCH_TOOL_ID, "web_search"))
+                val result = withContext(Dispatchers.IO) {
+                    webSearch.search(WebSearchIntent.query(request.text))
+                }
+                val results = (result["results"] as? List<*>)?.isNotEmpty() == true
+                val failed = result["error"] != null || !results
+                emit(StreamEvent.ToolFinished(PRE_SEARCH_TOOL_ID, failed))
+                val block = WebSearchIntent.formatResult(result)
+                effective = request.copy(
+                    extraContext = joinExtraContext(request.extraContext, block),
+                    webSearchPreFetched = true,
+                )
+                preFetched = true
+            }
+            tools.beginRequest(request.text, preFetched)
+            emitAll(b.stream(effective))
+        }
     }
+
+    private fun joinExtraContext(existing: String, addition: String): String =
+        listOf(existing.trim(), addition.trim())
+            .filter { it.isNotEmpty() }
+            .joinToString("\n\n")
 
     /**
      * Immediately wakes the native engine and asks it to stop generating.
@@ -124,5 +158,10 @@ class AgentEngine(
 
     suspend fun close() = lock.withLock {
         tearDownLocked()
+    }
+
+    private companion object {
+        /** UI-only id for the app-run pre-search; backend tool ids are positive. */
+        const val PRE_SEARCH_TOOL_ID = Long.MIN_VALUE
     }
 }

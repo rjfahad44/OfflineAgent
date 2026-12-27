@@ -42,6 +42,7 @@ internal class LiteRtBackend(
     private val appContext = context.applicationContext
     @Volatile private var engine: Engine? = null
     @Volatile private var conversation: Conversation? = null
+    @Volatile private var conversationOnline: Boolean? = null
     @Volatile private var caps: ModelCapabilities = ModelCapabilities.TextOnly
 
     /** Serialises conversation creation/replacement so a failed turn can recover cleanly. */
@@ -126,7 +127,8 @@ internal class LiteRtBackend(
         return SamplerConfig(topK = s.topK, topP = s.topP.toDouble(), temperature = s.temperature.toDouble())
     }
 
-    private fun systemPrompt(): String = settings.get().effectivePrompt(DEFAULT_SYSTEM_PROMPT)
+    private fun systemPrompt(online: Boolean): String =
+        NetworkStatus.withStatus(settings.get().effectivePrompt(DEFAULT_SYSTEM_PROMPT), online)
 
     /** Turns that fit in ~55% of the context window, oldest dropped first. */
     private fun historySnapshot(): List<ChatTurn> {
@@ -145,51 +147,55 @@ internal class LiteRtBackend(
 
     private fun newConversation(e: Engine): Conversation {
         val history = historySnapshot()
-        val system = systemPrompt()
+        val online = NetworkStatus.isOnline(appContext)
+        val system = systemPrompt(online)
         val toolsList = listOf(tool(tools))
         val sampler = currentSampler()
-        if (history.isEmpty()) {
-            return e.createConversation(
-                ConversationConfig(
-                    systemInstruction = Contents.of(system),
-                    tools = toolsList,
-                    samplerConfig = sampler,
-                )
-            )
-        }
-        val initial = history.map { turn ->
-            if (turn.role == "assistant" || turn.role == "agent") Message.model(turn.text)
-            else Message.user(turn.text)
-        }
-        return try {
+        val created = if (history.isEmpty()) {
             e.createConversation(
                 ConversationConfig(
                     systemInstruction = Contents.of(system),
-                    initialMessages = initial,
                     tools = toolsList,
                     samplerConfig = sampler,
                 )
             )
-        } catch (t: Throwable) {
-            if (t is CancellationException) throw t
-            // Some model builds reject pre-seeded messages; keep continuity by
-            // putting a compact transcript into the system instruction instead.
-            val transcript = buildString {
-                append(system.trim())
-                append("\n\nCONVERSATION SO FAR (continue this chat; refer back to it when relevant):\n")
-                for (turn in history) {
-                    val who = if (turn.role == "assistant" || turn.role == "agent") "Assistant" else "User"
-                    append(who).append(": ").append(turn.text.trim()).append('\n')
-                }
+        } else {
+            val initial = history.map { turn ->
+                if (turn.role == "assistant" || turn.role == "agent") Message.model(turn.text)
+                else Message.user(turn.text)
             }
-            e.createConversation(
-                ConversationConfig(
-                    systemInstruction = Contents.of(transcript),
-                    tools = toolsList,
-                    samplerConfig = sampler,
+            try {
+                e.createConversation(
+                    ConversationConfig(
+                        systemInstruction = Contents.of(system),
+                        initialMessages = initial,
+                        tools = toolsList,
+                        samplerConfig = sampler,
+                    )
                 )
-            )
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                // Some model builds reject pre-seeded messages; keep continuity by
+                // putting a compact transcript into the system instruction instead.
+                val transcript = buildString {
+                    append(system.trim())
+                    append("\n\nCONVERSATION SO FAR (continue this chat; refer back to it when relevant):\n")
+                    for (turn in history) {
+                        val who = if (turn.role == "assistant" || turn.role == "agent") "Assistant" else "User"
+                        append(who).append(": ").append(turn.text.trim()).append('\n')
+                    }
+                }
+                e.createConversation(
+                    ConversationConfig(
+                        systemInstruction = Contents.of(transcript),
+                        tools = toolsList,
+                        samplerConfig = sampler,
+                    )
+                )
+            }
         }
+        conversationOnline = online
+        return created
     }
 
     override suspend fun applySettings() {
@@ -204,6 +210,13 @@ internal class LiteRtBackend(
         activeEpoch.set(epoch)
         return flow {
         if (activeEpoch.get() != epoch) return@flow
+        // Connectivity can change between messages; refresh the system prompt's
+        // NETWORK status before every request rather than only at chat start.
+        val onlineNow = NetworkStatus.isOnline(appContext)
+        if (conversation != null && conversationOnline != onlineNow) {
+            replaceConversation()
+            if (activeEpoch.get() != epoch) return@flow
+        }
         val conv = conversationOrCreate()
         if (activeEpoch.get() != epoch) return@flow
         val imagePath = request.imagePath?.takeIf { caps.vision }
@@ -347,6 +360,7 @@ internal class LiteRtBackend(
                 val c = conversation
                 val e = engine
                 conversation = null
+                conversationOnline = null
                 engine = null
                 c to e
             }
@@ -366,7 +380,8 @@ internal class LiteRtBackend(
 
     private fun estimateHistoryTokens(): Int {
         val all = synchronized(turnsLock) { turns.toList() }
-        return all.sumOf { estimateTokens(it.text) + 8 } + estimateTokens(systemPrompt())
+        return all.sumOf { estimateTokens(it.text) + 8 } +
+            estimateTokens(systemPrompt(NetworkStatus.isOnline(appContext)))
     }
 
     /** Reuses the live conversation, or opens a new one after a failed turn. */

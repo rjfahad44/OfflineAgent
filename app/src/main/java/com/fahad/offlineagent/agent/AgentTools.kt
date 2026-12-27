@@ -41,8 +41,13 @@ class AgentTools(
     @Volatile
     private var activeRequest: String = ""
 
-    fun beginRequest(text: String) {
+    /** True when app-side pre-search already supplied web results for this message. */
+    @Volatile
+    private var webResultsProvided: Boolean = false
+
+    fun beginRequest(text: String, webResultsProvided: Boolean = false) {
         activeRequest = text
+        this.webResultsProvided = webResultsProvided
     }
 
     private fun blocked(tool: String): Map<String, Any>? =
@@ -134,6 +139,12 @@ class AgentTools(
     fun web_search(
         @ToolParam(description = "Short web search query, e.g. latest technology news") query: String,
     ): Map<String, Any> {
+        if (webResultsProvided) {
+            return mapOf(
+                "status" to "LIVE WEB RESULTS were already provided in the prompt for this message. " +
+                    "Use them to answer instead of searching again.",
+            )
+        }
         blocked("web_search")?.let { return it }
         return webSearch.search(query)
     }

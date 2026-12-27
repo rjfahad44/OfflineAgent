@@ -1,5 +1,6 @@
 package com.fahad.offlineagent.agent
 
+import android.content.Context
 import android.os.ParcelFileDescriptor
 import com.fahad.offlineagent.data.ModelFormat
 import com.fahad.offlineagent.data.ModelLimits
@@ -40,11 +41,15 @@ import kotlin.coroutines.coroutineContext
  *  - feeds images through the multimodal projector (mmproj) when one is attached.
  */
 internal class GgufBackend(
+    context: Context,
     private val store: ModelStore,
     private val tools: AgentTools,
     private val settings: SettingsStore,
     private val model: StoredModel,
 ) : ChatBackend {
+
+    private val appContext = context.applicationContext
+
     /** Serialises calls that use the native context pointer (completion/tokenize/release). */
     private val nativeMutex = Mutex()
 
@@ -282,11 +287,18 @@ internal class GgufBackend(
         val tmpl = template
         val toolbox = GgufToolbox(tools)
 
+        // Live connectivity is re-read for every request (not at chat start) so
+        // the tiny model knows whether it can rely on online results at all.
+        val online = NetworkStatus.isOnline(appContext)
+
         // Resolve intent once, from the user's own words. No intent -> no tool
         // section in the prompt at all, so the model has nothing to call.
-        val allowed = ToolIntent.allowedTools(request.text)
+        // Offline, or when the app already pre-fetched web results, web_search
+        // is not offered so the model cannot waste a turn (or loop) on it.
+        val baseAllowed = ToolIntent.allowedTools(request.text)
+        val allowed = if (!online || request.webSearchPreFetched) baseAllowed - "web_search" else baseAllowed
         val system = buildString {
-            append(s.effectivePrompt(DEFAULT_SYSTEM_PROMPT).trim())
+            append(NetworkStatus.withStatus(s.effectivePrompt(DEFAULT_SYSTEM_PROMPT), online))
             val extra = request.extraContext.trim()
             if (extra.isNotEmpty()) {
                 append("\n\n")

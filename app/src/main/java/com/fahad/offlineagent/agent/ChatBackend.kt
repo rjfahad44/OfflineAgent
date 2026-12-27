@@ -14,11 +14,16 @@ data class ChatRequest(
     val text: String,
     val imagePath: String? = null,
     /**
-     * Extra system guidance for this turn (remembered facts, relevant excerpts
-     * from earlier chats). GGUF appends it to the system prompt; LiteRT-LM
-     * prefixes the user message with it.
+     * Extra system guidance for this turn (remembered facts, live web results).
+     * GGUF appends it to the system prompt; LiteRT-LM prefixes the user message.
      */
     val extraContext: String = "",
+    /**
+     * True when the app already ran web search for this message and put the
+     * results in [extraContext]; the backend then skips offering/calling the
+     * `web_search` tool again.
+     */
+    val webSearchPreFetched: Boolean = false,
 )
 
 /** Token accounting for one generated reply. */

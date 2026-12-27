@@ -5,7 +5,7 @@ persistent chat history, markdown replies and a full settings screen.
 Models can be `.litertlm` (LiteRT-LM, GPU with CPU fallback) or `.gguf`
 (llama.cpp, CPU): both can stay installed and you can switch engines at any
 time. `INTERNET` is used only for the optional model download in Settings and
-the explicit `web_search` tool — normal conversations stay on the phone.
+for web search — normal conversations stay on the phone.
 
 ## Features
 
@@ -48,9 +48,12 @@ the explicit `web_search` tool — normal conversations stay on the phone.
   - `getBatteryStatus`, `getStorageInfo`, `copyText`
   - `sum` (math sanity check)
   - `web_search` — keyless DuckDuckGo HTML search for fresh/verified facts
-    when the phone is online (top results with title, URL and snippet). The
-    query is only sent when the model invokes the tool; offline/failed searches
-    return a short error so the model can say so plainly.
+    when the phone is online (top results with title, URL and snippet). Before
+    each request the app checks live connectivity (`NETWORK: ONLINE/OFFLINE`
+    is added to the system prompt every turn), and when a message needs fresh
+    facts it runs the search itself and injects the top results into the prompt
+    so small models do not skip the tool call. Offline/failed searches fall back
+    to local knowledge with a short "may be outdated" note.
 
 ## Architecture
 
@@ -111,11 +114,13 @@ loop over the same tools after each generation.
 
 ## Notes
 
-- `INTERNET` is used only by `ModelDownloader` (a direct `.litertlm` or `.gguf`
-  link typed in Settings) and the `web_search` tool (DuckDuckGo HTML results;
-  `ACCESS_NETWORK_STATE` lets it report offline instantly). Inference, local
-  tools, history and notes stay on the device; `<queries>` in the manifest lets
-  the app see launchable apps on Android 11+ (no `QUERY_ALL_PACKAGES`).
+- `INTERNET` is used by `ModelDownloader` (a direct `.litertlm` or `.gguf`
+  link typed in Settings) and web search (DuckDuckGo HTML results).
+  `ACCESS_NETWORK_STATE` is used before every request to add
+  `NETWORK: ONLINE` / `NETWORK: OFFLINE` to the system prompt and to skip
+  pre-search instantly when offline. Inference, local tools, history and notes
+  stay on the device; `<queries>` in the manifest lets the app see launchable
+  apps on Android 11+ (no `QUERY_ALL_PACKAGES`).
 - `engine.initialize()` can take ~10 s; it runs on `Dispatchers.Default`.
 - GGUF runs on llama.cpp via `llamacpp-kotlin` (prebuilt JNI, CPU, no NDK
   needed). The GGUF prompt is rebuilt from the in-memory chat history each turn

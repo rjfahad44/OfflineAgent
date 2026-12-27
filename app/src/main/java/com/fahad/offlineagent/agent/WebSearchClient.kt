@@ -1,8 +1,6 @@
 package com.fahad.offlineagent.agent
 
 import android.content.Context
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import android.net.Uri
 import android.text.Html
 import java.io.IOException
@@ -17,11 +15,11 @@ import java.util.Locale
 /**
  * Keyless, best-effort web search backed by DuckDuckGo's HTML endpoints.
  *
- * Only called when the model invokes the `web_search` tool, so ordinary chat
- * stays local. Results are intentionally small (top few results, short
- * snippets): they are packed into the model's prompt and token context is
- * scarce on a phone. Blocking network work happens on the tool-calling thread
- * (LiteRT-LM's tool thread / GGUF's IO dispatcher), never on the main thread.
+ * Called by the app's pre-search before generation (when a message needs fresh
+ * information) and by the `web_search` tool. Results are intentionally small
+ * (top few results, short snippets): they are packed into the model's prompt
+ * and token context is scarce on a phone. Blocking network work runs on a
+ * background dispatcher, never on the main thread.
  */
 internal class WebSearchClient(context: Context) {
 
@@ -30,7 +28,7 @@ internal class WebSearchClient(context: Context) {
     fun search(rawQuery: String): Map<String, Any> {
         val query = rawQuery.trim().replace(WHITESPACE, " ").take(MAX_QUERY_CHARS)
         if (query.isEmpty()) return mapOf("error" to "Empty search query.")
-        if (!isOnline()) {
+        if (!NetworkStatus.isOnline(appContext)) {
             return mapOf("error" to "The phone is offline, so web search is unavailable.")
         }
 
@@ -68,13 +66,6 @@ internal class WebSearchClient(context: Context) {
             "currentDate" to LocalDate.now().toString(),
             "results" to emptyList<Map<String, String>>(),
         )
-    }
-
-    private fun isOnline(): Boolean {
-        val cm = appContext.getSystemService(ConnectivityManager::class.java) ?: return true
-        val network = cm.activeNetwork ?: return false
-        val caps = cm.getNetworkCapabilities(network) ?: return false
-        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
 
     private fun fetch(url: String): String {
