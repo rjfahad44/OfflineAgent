@@ -33,6 +33,7 @@ internal object ToolLabelCatalog {
         "savenote" -> ToolLabels("Saving note…", "Note saved", "Couldn't save note")
         "searchnotes" -> ToolLabels("Searching notes…", "Notes searched", "Couldn't search notes")
         "sum" -> ToolLabels("Calculating…", "Calculated", "Couldn't calculate")
+        "web_search" -> ToolLabels("Searching the web…", "Web search done", "Couldn't search the web")
         "listapps" -> ToolLabels("Listing apps…", "Apps listed", "Couldn't list apps")
         "openapp" -> ToolLabels("Opening app…", "App opened", "Couldn't open app")
         "getbatterystatus" -> ToolLabels("Checking battery…", "Battery checked", "Couldn't check battery")
@@ -44,7 +45,7 @@ internal object ToolLabelCatalog {
 
 /** Tool names exposed by [GgufToolbox], duplicated here only as a safe default for legacy text. */
 internal val DEFAULT_KNOWN_TOOLS: Set<String> = setOf(
-    "getCurrentTime", "setTimer", "setAlarm", "saveNote", "searchNotes", "sum",
+    "getCurrentTime", "setTimer", "setAlarm", "saveNote", "searchNotes", "web_search", "sum",
     "listApps", "openApp", "getBatteryStatus", "getStorageInfo", "copyText",
 )
 

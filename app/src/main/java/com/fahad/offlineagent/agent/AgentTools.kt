@@ -35,6 +35,8 @@ class AgentTools(
     private val notes: NoteDao,
 ) : ToolSet {
 
+    private val webSearch = WebSearchClient(context)
+
     /** The user message the model is currently answering. Set by [AgentEngine]. */
     @Volatile
     private var activeRequest: String = ""
@@ -124,6 +126,16 @@ class AgentTools(
         blocked("searchNotes")?.let { return it }
         val found = notes.search(query.trim().take(60)).map { it.text.take(200) }
         return mapOf("count" to found.size, "notes" to found)
+    }
+
+    // ---- Web --------------------------------------------------------------
+
+    @Tool(description = "Search the web for current information; returns top results with title, URL and snippet")
+    fun web_search(
+        @ToolParam(description = "Short web search query, e.g. latest technology news") query: String,
+    ): Map<String, Any> {
+        blocked("web_search")?.let { return it }
+        return webSearch.search(query)
     }
 
     // ---- Math -------------------------------------------------------------

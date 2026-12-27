@@ -11,6 +11,10 @@ import java.util.Locale
  * offered (GGUF) and only permitted to execute (both engines) when the request
  * clearly matches them; everything else is treated as normal conversation.
  *
+ * `web_search` is the one exception: it is read-only, so it is offered on every
+ * non-empty request and the system prompt decides when fresh/verified web
+ * information is needed. Its [allows] check still requires a non-blank request.
+ *
  * The rules are deliberately verb/possessive-anchored: mentioning a timer or a
  * battery in a story or a general question must NOT look like a request.
  */
@@ -119,17 +123,20 @@ internal object ToolIntent {
         """\b(story|stories|poem|essay|joke|lyrics|song|fiction|hypothetical|roleplay)\b"""
     )
 
-    /** Names of the tools the user's message explicitly asks for. */
+    /** Names of the tools allowed for the user's message. */
     fun allowedTools(text: String): Set<String> {
         val normalized = text.trim()
         if (normalized.isEmpty()) return emptySet()
         val noSideEffects = informationalStart.containsMatchIn(normalized) ||
             creativeMention.containsMatchIn(normalized)
-        return rules.asSequence()
+        val matched = rules.asSequence()
             .filter { (_, pattern) -> pattern.containsMatchIn(normalized) }
             .filter { (name, _) -> !(noSideEffects && name in actionTools) }
             .map { it.first }
             .toSet()
+        // web_search is read-only and the model decides from the system prompt
+        // when it needs fresh/verified information, so offer it on every turn.
+        return matched + WEB_SEARCH
     }
 
     /**
@@ -145,6 +152,8 @@ internal object ToolIntent {
         // Models sometimes answer with the snake_case / lower-case variant.
         return allowed.any { it.equals(normalizedTool, ignoreCase = true) }
     }
+
+    private const val WEB_SEARCH = "web_search"
 
     /** Human-readable list used in error messages handed back to the model. */
     fun describe(tools: Set<String>): String =

@@ -13,9 +13,10 @@ internal data class ToolCall(val name: String, val args: JSONObject)
  * [AgentTools] methods LiteRT-LM exposes via `@Tool`.
  *
  * Only tools the user actually asked for are described to the model
- * ([promptSection]), and [execute] refuses anything outside that set. A model
- * that hallucinates a tool call during normal conversation therefore cannot
- * change anything on the phone.
+ * ([promptSection]), except read-only `web_search`, which is always listed so
+ * the model can decide when it needs fresh information. [execute] still refuses
+ * any tool outside that set. A model that hallucinates a tool call during
+ * normal conversation therefore cannot change anything on the phone.
  */
 internal class GgufToolbox(private val tools: AgentTools) {
 
@@ -73,6 +74,11 @@ internal class GgufToolbox(private val tools: AgentTools) {
             listOf(ToolParamSpec("query", "string", "A single keyword to look for")),
         ) { args -> tools.searchNotes(args.reqString("query")) },
         ToolSpec(
+            "web_search",
+            "Search the web for current information; returns top results with title, URL and snippet",
+            listOf(ToolParamSpec("query", "string", "Short web search query")),
+        ) { args -> tools.web_search(args.reqString("query")) },
+        ToolSpec(
             "sum",
             "Add up a list of numbers",
             listOf(ToolParamSpec("numbers", "number[]", "The numbers to add")),
@@ -118,10 +124,19 @@ internal class GgufToolbox(private val tools: AgentTools) {
         if (allowed.isEmpty()) return ""
         val offered = specs.filter { spec -> allowed.any { it.equals(spec.name, ignoreCase = true) } }
         if (offered.isEmpty()) return ""
+        val hasWebSearch = offered.any { it.name == "web_search" }
+        val hasActionTools = offered.any { it.name != "web_search" }
         return buildString {
             appendLine("TOOL USE")
-            appendLine("The user asked for an action that one of these tools performs.")
-            appendLine("Reply with ONLY one JSON object and nothing else, in this exact shape:")
+            if (hasActionTools) {
+                appendLine("The user asked for an action that one of these tools performs.")
+                if (hasWebSearch) {
+                    appendLine("Use web_search only if the request also needs current or verified online information.")
+                }
+            } else {
+                appendLine("You may call web_search only when the request needs current or verified online information (news, prices, weather, scores, recent events, or facts you are unsure of). For normal conversation, answer directly in plain text without calling a tool.")
+            }
+            appendLine("To call a tool, reply with ONLY one JSON object and nothing else, in this exact shape:")
             appendLine("""{"tool":"<name>","args":{...}}""")
             appendLine("Do not wrap the JSON in markdown. After you send it you will receive a message starting with TOOL RESULT; use that result to answer the user. Do not call a tool that is not listed here.")
             appendLine("Available tools for this request:")
