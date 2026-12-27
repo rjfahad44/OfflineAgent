@@ -38,7 +38,7 @@ interface NoteDao {
 
 @Database(
     entities = [NoteEntity::class, ThreadEntity::class, MessageEntity::class, MemoryEntity::class],
-    version = 4,
+    version = 5,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -91,5 +91,12 @@ val MIGRATION_3_4 = object : Migration(3, 4) {
                 "`text` TEXT NOT NULL, " +
                 "`createdAt` INTEGER NOT NULL)"
         )
+    }
+}
+
+/** v4 -> v5: assistant thinking/reasoning is persisted separately from the visible answer. */
+val MIGRATION_4_5 = object : Migration(4, 5) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE `messages` ADD COLUMN `thinking` TEXT NOT NULL DEFAULT ''")
     }
 }

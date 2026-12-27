@@ -14,6 +14,10 @@ import com.fahad.offlineagent.agent.AgentEngine
 import com.fahad.offlineagent.agent.ChatRequest
 import com.fahad.offlineagent.agent.ChatTurn
 import com.fahad.offlineagent.agent.ModelCapabilities
+import com.fahad.offlineagent.agent.ModelOutput
+import com.fahad.offlineagent.agent.ParsedOutput
+import com.fahad.offlineagent.agent.StreamEvent
+import com.fahad.offlineagent.agent.ToolLabelCatalog
 import com.fahad.offlineagent.data.HistoryDao
 import com.fahad.offlineagent.data.MemoryManager
 import com.fahad.offlineagent.data.MessageEntity
@@ -52,12 +56,28 @@ enum class Phase { NeedsModel, Loading, Ready, Error }
 enum class Screen { Chat, Notes, Settings }
 enum class ModelBusy { Idle, Downloading, Importing, Loading }
 
+enum class ToolActivityState { Running, Done, Failed }
+
+@Immutable
+data class ToolActivityUi(
+    val id: Long,
+    val progressLabel: String,
+    val doneLabel: String,
+    val failedLabel: String,
+    val state: ToolActivityState = ToolActivityState.Running,
+)
+
 @Immutable
 data class ChatMessage(
     val id: Long,
     val role: Role,
     val text: String,
     val streaming: Boolean = false,
+    /** Collapsible reasoning text streamed before the visible answer. */
+    val thinking: String = "",
+    val thinkingStreaming: Boolean = false,
+    /** Friendly labels for tool calls; raw tool JSON is never displayed. */
+    val tools: List<ToolActivityUi> = emptyList(),
     /** Local file path of the image attached to a user message, if any. */
     val imagePath: String? = null,
     /** Epoch millis when the message was sent / completed. */
@@ -756,7 +776,7 @@ class ChatViewModel(
                     backendThreadId = threadId
                     hydratedId = threadId
                 } else {
-                    val turns = rows.map { ChatTurn(if (it.role == "user") "user" else "assistant", it.text) }
+                    val turns = rows.mapNotNull { it.toBackendTurn() }
                     conversationLock.withLock {
                         if (_ui.value.activeThreadId == threadId && !_ui.value.generating) {
                             runCatching { agent.hydrate(turns) }
@@ -808,7 +828,7 @@ class ChatViewModel(
             conversationLock.withLock {
                 if (seq != navSeq || _ui.value.activeThreadId != threadId || _ui.value.generating) return@withLock
                 if (backendThreadId == threadId) return@withLock
-                val turns = rows.map { ChatTurn(if (it.role == "user") "user" else "assistant", it.text) }
+                val turns = rows.mapNotNull { it.toBackendTurn() }
                 if (turns.isNotEmpty()) runCatching { agent.hydrate(turns) } else runCatching { agent.resetConversation() }
                 backendThreadId = threadId
                 _ui.update { s ->
@@ -1295,28 +1315,133 @@ class ChatViewModel(
         startTicker(replyId, token)
 
         val sb = StringBuilder()
+        val thinkSb = StringBuilder()
+        val tools = ArrayList<ToolActivityUi>()
+        var thinkingActive = false
+        var thinkingBlockStarted = false
+        var answerBreakPending = false
         var lastPublish = 0L
         var finalized = false
+
+        fun trimTrailingWhitespace(sb: StringBuilder) {
+            while (sb.isNotEmpty() && sb.last().isWhitespace()) sb.setLength(sb.length - 1)
+        }
+
+        fun push(force: Boolean) {
+            val now = SystemClock.uptimeMillis()
+            if (!force && now - lastPublish < 50) return
+            lastPublish = now
+            val textNow = sb.toString()
+            val thinkNow = thinkSb.toString()
+            val toolsNow = tools.toList()
+            val activeThink = thinkingActive
+            updateMessage(replyId, token) { m ->
+                m.copy(
+                    text = textNow,
+                    thinking = thinkNow,
+                    thinkingStreaming = activeThink,
+                    tools = toolsNow,
+                    streaming = true,
+                    activity = if (textNow.isEmpty()) null else "Generating…",
+                )
+            }
+            val approxOut = estimateTokens(textNow.length + thinkNow.length)
+            _ui.update { s ->
+                if (activeGenId != token) s
+                else s.copy(contextUsed = (baseUsed + approxOut).coerceIn(0, window))
+            }
+        }
+
         try {
-            agent.stream(ChatRequest(prompt, image, extraContext)).collect { chunk ->
+            agent.stream(ChatRequest(prompt, image, extraContext)).collect { event ->
                 if (activeGenId != token) throw CancellationException("superseded")
-                sb.append(chunk)
-                val now = SystemClock.uptimeMillis()
-                if (now - lastPublish >= 50) {
-                    lastPublish = now
-                    val approxOut = estimateTokens(sb.length)
-                    updateMessage(replyId, token) {
-                        it.copy(text = sb.toString(), streaming = true, activity = "Generating…")
+                when (event) {
+                    is StreamEvent.Thinking -> {
+                        if (!thinkingActive) {
+                            thinkingActive = true
+                            thinkingBlockStarted = false
+                        }
+                        if (!thinkingBlockStarted) {
+                            val leadTrimmed = event.delta.trimStart()
+                            if (leadTrimmed.isNotEmpty()) {
+                                if (thinkSb.isNotEmpty()) {
+                                    trimTrailingWhitespace(thinkSb)
+                                    thinkSb.append("\n\n")
+                                }
+                                thinkSb.append(leadTrimmed)
+                                thinkingBlockStarted = true
+                            }
+                        } else {
+                            thinkSb.append(event.delta)
+                        }
+                        if (sb.isNotBlank()) answerBreakPending = true
+                        push(force = false)
                     }
-                    _ui.update { s ->
-                        if (activeGenId != token) s
-                        else s.copy(contextUsed = (baseUsed + approxOut).coerceIn(0, window))
+                    is StreamEvent.ThinkingRecovered -> {
+                        val moved = event.answer
+                        if (moved.isNotEmpty()) {
+                            val cut = if (sb.endsWith(moved)) moved.length else sb.length
+                            sb.setLength(sb.length - cut)
+                            if (thinkSb.isNotEmpty()) {
+                                trimTrailingWhitespace(thinkSb)
+                                thinkSb.append("\n\n")
+                            }
+                            thinkSb.append(moved)
+                            thinkingBlockStarted = true
+                        } else {
+                            thinkingBlockStarted = false
+                        }
+                        if (sb.isNotBlank()) answerBreakPending = true
+                        thinkingActive = true
+                    }
+                    StreamEvent.ThinkingFinished -> {
+                        thinkingActive = false
+                        thinkingBlockStarted = false
+                        if (sb.isNotBlank()) answerBreakPending = true
+                        push(force = true)
+                    }
+                    is StreamEvent.Answer -> {
+                        if (event.delta.isNotEmpty()) {
+                            thinkingActive = false
+                            if (answerBreakPending) {
+                                answerBreakPending = false
+                                if (sb.isNotBlank()) {
+                                    trimTrailingWhitespace(sb)
+                                    sb.append("\n\n")
+                                }
+                                sb.append(event.delta.trimStart())
+                            } else {
+                                sb.append(event.delta)
+                            }
+                            push(force = false)
+                        }
+                    }
+                    is StreamEvent.ToolStarted -> {
+                        val labels = ToolLabelCatalog.labels(event.toolName)
+                        tools += ToolActivityUi(
+                            id = event.id,
+                            progressLabel = labels.progress,
+                            doneLabel = labels.done,
+                            failedLabel = labels.failed,
+                        )
+                        if (sb.isNotBlank()) answerBreakPending = true
+                        push(force = true)
+                    }
+                    is StreamEvent.ToolFinished -> {
+                        val idx = tools.indexOfFirst { it.id == event.id }
+                        if (idx >= 0) {
+                            tools[idx] = tools[idx].copy(
+                                state = if (event.failed) ToolActivityState.Failed else ToolActivityState.Done,
+                            )
+                        }
+                        if (sb.isNotBlank()) answerBreakPending = true
+                        push(force = true)
                     }
                 }
             }
             if (stopGenId == token) {
                 finalized = true
-                finishStopped(threadId, replyId, sb.toString(), token, started)
+                finishStopped(threadId, replyId, sb.toString(), thinkSb.toString(), token, started)
                 return
             }
             finalized = true
@@ -1324,19 +1449,28 @@ class ChatViewModel(
             // is being persisted must not leave the bubble spinning or save the
             // reply twice.
             withContext(NonCancellable) {
-                val finalText = sb.toString().ifBlank { "(no response)" }
+                val answer = sb.toString()
+                val thinking = thinkSb.toString().trim()
+                val finalText = answer.ifBlank { "(no response)" }
                 val duration = (SystemClock.elapsedRealtime() - started).coerceAtLeast(1)
                 val usage = agent.lastUsage
                 val outputTokens = usage?.outputTokens?.takeIf { it > 0 } ?: estimateTokens(finalText.length)
                 val inputTokens = usage?.inputTokens ?: 0
                 val tps = outputTokens * 1000f / duration
                 val stats = MessageStats(inputTokens, outputTokens, duration, tps)
-                val persistedId = persistAssistant(threadId, finalText, stats)
+                val persistedId = persistAssistant(threadId, finalText, thinking, stats)
                 refreshThreads()
                 if (activeGenId == token) {
                     updateMessage(replyId, token) {
                         it.copy(
                             text = finalText,
+                            thinking = thinking,
+                            thinkingStreaming = false,
+                            tools = it.tools.map { tool ->
+                                if (tool.state == ToolActivityState.Running) {
+                                    tool.copy(state = ToolActivityState.Done)
+                                } else tool
+                            },
                             streaming = false,
                             activity = null,
                             timestamp = System.currentTimeMillis(),
@@ -1354,7 +1488,7 @@ class ChatViewModel(
                 }
             }
         } catch (e: CancellationException) {
-            if (!finalized) finishStopped(threadId, replyId, sb.toString(), token, started)
+            if (!finalized) finishStopped(threadId, replyId, sb.toString(), thinkSb.toString(), token, started)
             throw e
         } catch (t: Throwable) {
             if (activeGenId == token) publishError(replyId, t.message ?: "generation failed", token)
@@ -1374,10 +1508,12 @@ class ChatViewModel(
         threadId: Long,
         replyId: Long,
         generated: String,
+        thinking: String,
         token: Long,
         started: Long,
     ) = withContext(NonCancellable) {
         val partial = generated.trim()
+        val thought = thinking.trim()
         val duration = (SystemClock.elapsedRealtime() - started).coerceAtLeast(1)
         // Give the backend a brief moment to publish usage after native stop.
         delay(120)
@@ -1387,12 +1523,17 @@ class ChatViewModel(
         val tps = outputTokens * 1000f / duration
         val stats = MessageStats(inputTokens, outputTokens, duration, tps)
         if (partial.isNotEmpty()) {
-            val persistedId = persistAssistant(threadId, partial, stats)
+            val persistedId = persistAssistant(threadId, partial, thought, stats)
             refreshThreads()
             if (activeGenId == token) {
                 updateMessage(replyId, token) {
                     it.copy(
                         text = partial,
+                        thinking = thought,
+                        thinkingStreaming = false,
+                        tools = it.tools.map { tool ->
+                            if (tool.state == ToolActivityState.Running) tool.copy(state = ToolActivityState.Done) else tool
+                        },
                         streaming = false,
                         activity = null,
                         timestamp = System.currentTimeMillis(),
@@ -1408,6 +1549,11 @@ class ChatViewModel(
             updateMessage(replyId, token) {
                 it.copy(
                     text = "(stopped)",
+                    thinking = thought,
+                    thinkingStreaming = false,
+                    tools = it.tools.map { tool ->
+                        if (tool.state == ToolActivityState.Running) tool.copy(state = ToolActivityState.Done) else tool
+                    },
                     streaming = false,
                     activity = null,
                     timestamp = System.currentTimeMillis(),
@@ -1426,10 +1572,12 @@ class ChatViewModel(
                 delay(1000)
                 if (activeGenId != token) break
                 val msg = _ui.value.messages.firstOrNull { it.id == replyId } ?: break
-                if (!msg.streaming || msg.text.isNotEmpty()) break
+                if (!msg.streaming || msg.text.isNotEmpty() || msg.thinking.isNotEmpty() || msg.tools.isNotEmpty()) break
                 idx = (idx + 1).coerceAtMost(stages.lastIndex)
                 updateMessage(replyId, token) { m ->
-                    if (m.streaming && m.text.isEmpty()) m.copy(activity = stages[idx]) else m
+                    if (m.streaming && m.text.isEmpty() && m.thinking.isEmpty() && m.tools.isEmpty()) {
+                        m.copy(activity = stages[idx])
+                    } else m
                 }
             }
         }
@@ -1447,7 +1595,7 @@ class ChatViewModel(
      * racing with persistence can never insert the same reply twice or abort
      * halfway.
      */
-    private suspend fun persistAssistant(threadId: Long, text: String, stats: MessageStats): Long? =
+    private suspend fun persistAssistant(threadId: Long, text: String, thinking: String, stats: MessageStats): Long? =
         withContext(NonCancellable + Dispatchers.IO) {
             if (threadId <= 0L) return@withContext null
             runCatching {
@@ -1457,6 +1605,7 @@ class ChatViewModel(
                         threadId = threadId,
                         role = "agent",
                         text = text,
+                        thinking = thinking,
                         createdAt = now,
                         inputTokens = stats.inputTokens,
                         outputTokens = stats.outputTokens,
@@ -1474,6 +1623,10 @@ class ChatViewModel(
             it.copy(
                 text = "Error: $message",
                 streaming = false,
+                thinkingStreaming = false,
+                tools = it.tools.map { tool ->
+                    if (tool.state == ToolActivityState.Running) tool.copy(state = ToolActivityState.Failed) else tool
+                },
                 activity = null,
                 timestamp = System.currentTimeMillis(),
             )
@@ -1576,7 +1729,7 @@ class ChatViewModel(
                 )
             }
             settings.update(lastThreadId = id)
-            val turns = rows.map { ChatTurn(if (it.role == "user") "user" else "assistant", it.text) }
+            val turns = rows.mapNotNull { it.toBackendTurn() }
             conversationLock.withLock {
                 if (seq != navSeq) return@withLock
                 if (backendThreadId == id || _ui.value.generating) return@withLock
@@ -1666,7 +1819,7 @@ class ChatViewModel(
                     screen = Screen.Chat,
                 )
             }
-            val turns = msgs.map { ChatTurn(if (it.role == "user") "user" else "assistant", it.text) }
+            val turns = msgs.mapNotNull { it.toBackendTurn() }
             conversationLock.withLock {
                 if (seq != navSeq) return@withLock
                 if (_ui.value.activeThreadId != target.id || _ui.value.generating) return@withLock
@@ -1691,18 +1844,37 @@ class ChatViewModel(
         }
     }
 
-    private fun MessageEntity.toChatMessage(): ChatMessage = ChatMessage(
-        id = id,
-        role = if (role == "user") Role.User else Role.Agent,
-        text = text,
-        imagePath = imagePath,
-        timestamp = createdAt,
-        inputTokens = inputTokens,
-        outputTokens = outputTokens,
-        durationMs = durationMs,
-        tokensPerSec = tokensPerSec,
-        dbId = id,
-    )
+    private fun MessageEntity.toChatMessage(): ChatMessage {
+        val isUser = role == "user"
+        val parsed = if (isUser) ParsedOutput("", text) else ModelOutput.split(text)
+        val storedThinking = thinking.trim()
+        val mergedThinking = when {
+            isUser -> ""
+            storedThinking.isEmpty() -> parsed.thinking
+            parsed.thinking.isEmpty() || parsed.thinking == storedThinking -> storedThinking
+            else -> storedThinking + "\n\n" + parsed.thinking
+        }
+        return ChatMessage(
+            id = id,
+            role = if (isUser) Role.User else Role.Agent,
+            text = parsed.visible,
+            thinking = mergedThinking,
+            imagePath = imagePath,
+            timestamp = createdAt,
+            inputTokens = inputTokens,
+            outputTokens = outputTokens,
+            durationMs = durationMs,
+            tokensPerSec = tokensPerSec,
+            dbId = id,
+        )
+    }
+
+    /** Backend history gets only visible answer text, never legacy think/tool markup. */
+    private fun MessageEntity.toBackendTurn(): ChatTurn? {
+        val visible = if (role == "user") text else ModelOutput.split(text).visible
+        if (visible.isBlank()) return null
+        return ChatTurn(if (role == "user") "user" else "assistant", visible)
+    }
 
     private fun ChatMessage.toTurn(): ChatTurn? {
         if (streaming || text.isBlank()) return null

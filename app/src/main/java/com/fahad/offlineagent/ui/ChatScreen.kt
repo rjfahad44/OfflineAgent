@@ -9,6 +9,7 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
@@ -60,10 +61,13 @@ import androidx.compose.material.icons.outlined.ArrowUpward
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.BatteryStd
 import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Menu
@@ -116,6 +120,7 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
@@ -1061,19 +1066,40 @@ private fun MessageRow(
             AssistantMark()
             Spacer(Modifier.width(11.dp))
             Column(Modifier.weight(1f)) {
-                if (msg.streaming && msg.text.isBlank()) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        TypingDots()
-                        Spacer(Modifier.width(4.dp))
-                        Text(
-                            msg.activity ?: "Thinking…",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
+                val hasThinking = msg.thinking.isNotBlank() || msg.thinkingStreaming
+                val hasTools = msg.tools.isNotEmpty()
+                val hasBody = hasThinking || hasTools || msg.text.isNotBlank()
+                if (!hasBody) {
+                    if (msg.streaming) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            TypingDots()
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                msg.activity ?: "Thinking…",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
                     }
                 } else {
+                    if (hasThinking) {
+                        ThinkingSection(
+                            messageId = msg.id,
+                            thinking = msg.thinking,
+                            active = msg.thinkingStreaming && msg.streaming,
+                            hasFollowingContent = msg.text.isNotBlank() || hasTools,
+                        )
+                        if (msg.text.isNotBlank() || hasTools || msg.streaming) Spacer(Modifier.height(8.dp))
+                    }
+                    if (hasTools) {
+                        ToolActivities(msg.tools)
+                        if (msg.text.isNotBlank() || msg.streaming) Spacer(Modifier.height(8.dp))
+                    }
                     if (msg.text.isNotBlank()) MarkdownText(msg.text)
-                    if (msg.streaming) {
+                    val runningTool = msg.tools.any { it.state == ToolActivityState.Running }
+                    val showBottomIndicator = msg.streaming &&
+                        (msg.text.isNotBlank() || (!msg.thinkingStreaming && !runningTool))
+                    if (showBottomIndicator) {
                         Spacer(Modifier.height(4.dp))
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             TypingDots()
@@ -1120,6 +1146,128 @@ private fun AssistantStats(msg: ChatMessage) {
         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
         modifier = Modifier.padding(top = 4.dp),
     )
+}
+
+@Composable
+private fun ThinkingSection(
+    messageId: Long,
+    thinking: String,
+    active: Boolean,
+    hasFollowingContent: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    // -1 = automatic (open while thinking, auto-collapse once the answer starts),
+    // 0/1 = user explicitly collapsed/expanded this message.
+    var manual by rememberSaveable(messageId) { mutableStateOf(-1) }
+    val autoExpanded = active || !hasFollowingContent
+    val expanded = when (manual) {
+        0 -> false
+        1 -> true
+        else -> autoExpanded
+    }
+    val chevronAngle by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        label = "thinkingChevron",
+    )
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
+    ) {
+        Column(Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { manual = if (expanded) 0 else 1 }
+                    .padding(horizontal = 11.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    Icons.Outlined.AutoAwesome,
+                    contentDescription = null,
+                    tint = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(15.dp),
+                )
+                Spacer(Modifier.width(7.dp))
+                Text(
+                    if (active) "Thinking…" else "Thought process",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (active) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                )
+                if (active) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(12.dp),
+                        strokeWidth = 1.5.dp,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                }
+                Icon(
+                    Icons.Outlined.ExpandMore,
+                    contentDescription = if (expanded) "Collapse thinking" else "Expand thinking",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp).rotate(chevronAngle),
+                )
+            }
+            if (expanded && thinking.isNotBlank()) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                Text(
+                    thinking.trim(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ToolActivities(tools: List<ToolActivityUi>, modifier: Modifier = Modifier) {
+    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        tools.forEach { tool ->
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                when (tool.state) {
+                    ToolActivityState.Running -> CircularProgressIndicator(
+                        modifier = Modifier.size(12.dp),
+                        strokeWidth = 1.5.dp,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    ToolActivityState.Done -> Icon(
+                        Icons.Outlined.CheckCircle,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    ToolActivityState.Failed -> Icon(
+                        Icons.Outlined.ErrorOutline,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
+                Spacer(Modifier.width(7.dp))
+                val label = when (tool.state) {
+                    ToolActivityState.Running -> tool.progressLabel
+                    ToolActivityState.Done -> tool.doneLabel
+                    ToolActivityState.Failed -> tool.failedLabel
+                }
+                Text(
+                    label,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (tool.state == ToolActivityState.Running) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                )
+            }
+        }
+    }
 }
 
 /** Draws an image file stored in app-private storage (downsampled off the main thread). */

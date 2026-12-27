@@ -6,7 +6,14 @@ plugins {
 
 android {
     namespace = "com.fahad.offlineagent"
-    compileSdk = 37
+    //compileSdk = 37
+
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 1
+        }
+    }
+
     defaultConfig {
         applicationId = "com.fahad.offlineagent"
         minSdk = 26   // LiteRT-LM AAR minSdk is 24; 26 chosen for per-app storage behavior
@@ -17,6 +24,7 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }

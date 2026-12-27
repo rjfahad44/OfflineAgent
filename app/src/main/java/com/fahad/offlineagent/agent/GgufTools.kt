@@ -106,6 +106,9 @@ internal class GgufToolbox(private val tools: AgentTools) {
 
     private val byName: Map<String, ToolSpec> = specs.associateBy { it.name }
 
+    /** Names accepted by [execute]; used by the stream parser to spot tool-like JSON. */
+    val knownToolNames: Set<String> get() = byName.keys
+
     /**
      * Tool instructions for the model. Returns an empty string when the user's
      * message did not ask for any action — in that case the model is not told
@@ -170,105 +173,6 @@ internal class GgufToolbox(private val tools: AgentTools) {
     companion object {
         private const val MAX_RESULT_CHARS = 3000
     }
-}
-
-/**
- * Strict parser for a tool-call reply. The whole message must be one JSON
- * object (a single fenced block is tolerated), and its tool name must be one of
- * the tools offered for this turn. Anything else — prose, code samples, an
- * unrelated JSON object — is treated as a normal answer, not an action.
- */
-internal fun parseToolCall(text: String, allowed: Set<String>): ToolCall? {
-    if (allowed.isEmpty()) return null
-    var s = text.trim()
-    if (s.startsWith("```")) {
-        val firstNewline = s.indexOf('\n')
-        s = if (firstNewline >= 0) s.substring(firstNewline + 1) else s.removePrefix("```")
-        val end = s.lastIndexOf("```")
-        if (end >= 0) s = s.substring(0, end)
-        s = s.trim()
-    }
-    val json = leadingJsonObject(s) ?: return null
-    val obj = runCatching { JSONObject(json) }.getOrNull() ?: return null
-
-    var name = ""
-    var args: JSONObject? = null
-
-    val fn = obj.optJSONObject("function")
-    if (fn != null) {
-        name = fn.stringOrNull("name").orEmpty()
-        args = objectArg(fn.opt("arguments") ?: fn.opt("args") ?: fn.opt("parameters"))
-    }
-    if (name.isEmpty()) {
-        name = (
-            obj.stringOrNull("tool")
-                ?: obj.stringOrNull("name")
-                ?: obj.stringOrNull("function")
-                ?: obj.stringOrNull("tool_name")
-                ?: return null
-            ).trim()
-    }
-    if (name.isEmpty()) return null
-    if (allowed.none { it.equals(name, ignoreCase = true) }) return null
-
-    if (args == null) {
-        args = objectArg(obj.opt("args") ?: obj.opt("arguments") ?: obj.opt("parameters") ?: obj.opt("params"))
-    }
-    if (args == null) {
-        // Allow flat arguments next to the tool name: {"tool":"setTimer","seconds":60}
-        val flat = JSONObject()
-        val skip = setOf("tool", "name", "function", "tool_name", "args", "arguments", "parameters", "params")
-        for (k in obj.keys()) {
-            if (k !in skip) flat.put(k, obj.get(k))
-        }
-        args = flat
-    }
-    return ToolCall(name, args)
-}
-
-/**
- * Returns the JSON object that starts at index 0, ignoring anything the model
- * writes after it. String literals and escapes are respected so braces inside
- * values do not end the object early.
- */
-private fun leadingJsonObject(s: String): String? {
-    if (s.isEmpty() || s[0] != '{') return null
-    var depth = 0
-    var inString = false
-    var escaped = false
-    for (i in s.indices) {
-        val c = s[i]
-        if (inString) {
-            when {
-                escaped -> escaped = false
-                c == '\\' -> escaped = true
-                c == '"' -> inString = false
-            }
-        } else {
-            when (c) {
-                '"' -> inString = true
-                '{' -> depth++
-                '}' -> {
-                    depth--
-                    if (depth == 0) return s.substring(0, i + 1)
-                    if (depth < 0) return null
-                }
-            }
-        }
-    }
-    return null
-}
-
-private fun objectArg(value: Any?): JSONObject? = when (value) {
-    is JSONObject -> value
-    is String -> runCatching { JSONObject(value) }.getOrNull()
-    else -> null
-}
-
-private fun JSONObject.stringOrNull(name: String): String? {
-    val v = opt(name)
-    if (v == null || v == JSONObject.NULL) return null
-    return v.toString().takeIf { it.isNotBlank() }
 }
 
 private fun JSONObject.reqInt(name: String): Int {

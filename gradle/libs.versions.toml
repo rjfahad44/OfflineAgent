@@ -1,14 +1,14 @@
 [versions]
-agp = "9.5.1"
-kotlin = "2.3.21"
+agp = "9.5.3"
+kotlin = "2.5.0"
 ksp = "2.3.16"
-composeBom = "2026.09.00"
-activityCompose = "1.10.1"
-lifecycle = "2.9.2"
-room = "2.7.2"
-coroutines = "1.10.2"
-litertlm = "0.20.1"
-llamacppKotlin = "0.5.1"
+composeBom = "2026.12.00"
+activityCompose = "1.13.1"
+lifecycle = "2.11.1"
+room = "2.8.5"
+coroutines = "1.11.0"
+litertlm = "0.21.0"
+llamacppKotlin = "0.5.3"
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

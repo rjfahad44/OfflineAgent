@@ -85,12 +85,6 @@ internal class GgufBackend(
     private val historyLock = Any()
     private val history = mutableListOf<GgufMsg>()
 
-    private data class Outcome(
-        val text: String,
-        val needsEmit: Boolean,
-        val streamed: Boolean,
-    )
-
     /** One loading strategy; retried with smaller contexts when RAM runs out. */
     private data class Attempt(val context: Int, val useMmap: Boolean)
 
@@ -259,7 +253,7 @@ internal class GgufBackend(
         }
     }
 
-    override fun stream(request: ChatRequest): Flow<String> {
+    override fun stream(request: ChatRequest): Flow<StreamEvent> {
         val epoch = epochCounter.incrementAndGet()
         activeEpoch.set(epoch)
         stopFlag.set(false)
@@ -267,7 +261,7 @@ internal class GgufBackend(
         return callbackFlow {
             launch(Dispatchers.IO) {
                 try {
-                    generate(request, epoch) { chunk -> trySend(chunk) }
+                    generate(request, epoch) { event -> trySend(event) }
                     close()
                 } catch (e: CancellationException) {
                     close(e)
@@ -283,7 +277,7 @@ internal class GgufBackend(
         }.buffer(Channel.UNLIMITED)
     }
 
-    private suspend fun generate(request: ChatRequest, epoch: Long, emitToken: (String) -> Unit) {
+    private suspend fun generate(request: ChatRequest, epoch: Long, emitEvent: (StreamEvent) -> Unit) {
         val s = settings.get()
         val tmpl = template
         val toolbox = GgufToolbox(tools)
@@ -309,6 +303,21 @@ internal class GgufBackend(
         synchronized(historyLock) { history += GgufMsg("user", userContent(request.text, imagePath != null)) }
 
         var rounds = 0
+        var toolSeq = 0L
+        var sawVisibleAnswer = false
+        var answerBreakPending = false
+        val forwardEvent: (StreamEvent) -> Unit = { event ->
+            if (event is StreamEvent.Answer && event.delta.isNotEmpty()) {
+                if (answerBreakPending && sawVisibleAnswer) {
+                    answerBreakPending = false
+                    emitEvent(StreamEvent.Answer("\n\n"))
+                }
+                sawVisibleAnswer = true
+                emitEvent(event)
+            } else {
+                emitEvent(event)
+            }
+        }
         while (true) {
             coroutineContext.ensureActive()
             if (stopFlag.get() || epoch != activeEpoch.get()) return
@@ -316,48 +325,93 @@ internal class GgufBackend(
             val (prompt, promptTokens) = buildPromptWithinBudget(system, tmpl)
             // The image only belongs to the user's first turn; re-attaching it
             // after a tool result would pay the vision-token cost twice.
-            val outcome = completeOnce(prompt, s, tmpl, emitToken, if (rounds == 0) imagePath else null)
+            val outcome = completeOnce(
+                prompt = prompt,
+                s = s,
+                tmpl = tmpl,
+                knownTools = toolbox.knownToolNames,
+                emitEvent = forwardEvent,
+                imagePath = if (rounds == 0) imagePath else null,
+            )
 
             // If the user pressed Stop (or the job was cancelled), keep whatever
             // was generated so the next message continues naturally, then finish
             // or propagate the cancellation. If a newer stream already took over,
             // leave its history untouched.
             if (stopFlag.get() || epoch != activeEpoch.get() || !coroutineContext.isActive) {
-                if (shouldSavePartial(epoch)) savePartial(promptTokens, outcome.text)
+                if (shouldSavePartial(epoch)) savePartial(promptTokens, outcome.answer)
                 if (!coroutineContext.isActive) coroutineContext.ensureActive()
                 return
             }
 
-            val call = if (!outcome.streamed) parseToolCall(outcome.text, allowed) else null
-            if (call != null) {
+            val callList = outcome.toolCalls
+            if (callList.isNotEmpty()) {
                 if (rounds >= MAX_TOOL_ROUNDS) {
                     error("The model kept calling tools without giving an answer")
                 }
                 rounds++
-                appendHistory(GgufMsg("assistant", outcome.text))
-                val result = toolbox.execute(call, request.text)
+                appendHistory(GgufMsg("assistant", assistantToolTurn(outcome.answer, outcome.toolRaw)))
+                val results = StringBuilder()
+                for (call in callList) {
+                    val showIndicator = ToolIntent.allows(call.name, request.text)
+                    val id = ++toolSeq
+                    if (showIndicator) emitEvent(StreamEvent.ToolStarted(id, call.name))
+                    val result = toolbox.execute(call, request.text)
+                    val failed = isToolErrorResult(result)
+                    if (showIndicator) emitEvent(StreamEvent.ToolFinished(id, failed))
+                    if (results.isNotEmpty()) results.append("\n\n")
+                    results.append("TOOL RESULT (${call.name}): $result\n")
+                    results.append("Use this result to answer the user in plain text.")
+                }
+                appendHistory(GgufMsg("user", results.toString()))
+                if (sawVisibleAnswer) answerBreakPending = true
+                continue
+            }
+
+            if (outcome.toolRaw != null) {
+                // The model started a tool-call payload but it was unreadable.
+                // Never show that raw JSON in chat: ask for a clean retry once
+                // per round, bounded by the same tool-round limit.
+                if (rounds >= MAX_TOOL_ROUNDS) {
+                    error("The model kept producing unreadable tool calls without giving an answer")
+                }
+                rounds++
+                appendHistory(GgufMsg("assistant", assistantToolTurn(outcome.answer, outcome.toolRaw)))
                 appendHistory(
                     GgufMsg(
                         "user",
-                        "TOOL RESULT (${call.name}): $result\n" +
-                            "Use this result to answer the user in plain text.",
+                        "That tool call was not valid JSON in the expected format. Reply with ONLY one valid " +
+                            "JSON object matching the tool format, or answer the user in plain text without calling a tool.",
                     )
                 )
+                if (sawVisibleAnswer) answerBreakPending = true
                 continue
             }
 
             if (stopFlag.get() || epoch != activeEpoch.get()) {
-                if (shouldSavePartial(epoch)) savePartial(promptTokens, outcome.text)
+                if (shouldSavePartial(epoch)) savePartial(promptTokens, outcome.answer)
                 return
             }
 
-            val answer = outcome.text
-            if (outcome.needsEmit && answer.isNotBlank()) emitToken(answer)
+            val answer = outcome.answer
             if (answer.isNotBlank()) appendHistory(GgufMsg("assistant", answer))
             recordUsage(promptTokens, answer)
             return
         }
     }
+
+    private fun assistantToolTurn(answer: String, toolRaw: String?): String {
+        val visible = answer.trimEnd()
+        val raw = toolRaw?.trim().orEmpty()
+        return when {
+            visible.isEmpty() -> raw
+            raw.isEmpty() -> visible
+            else -> visible + "\n" + raw
+        }
+    }
+
+    private fun isToolErrorResult(result: String): Boolean =
+        result.trimStart().startsWith("{\"error\":")
 
     /** True when this stream was stopped/cancelled and no newer stream has started since. */
     private fun shouldSavePartial(epoch: Long): Boolean =
@@ -426,10 +480,15 @@ internal class GgufBackend(
         prompt: String,
         s: SettingsStore.Snapshot,
         tmpl: ChatTemplate,
-        emitToken: (String) -> Unit,
+        knownTools: Set<String>,
+        emitEvent: (StreamEvent) -> Unit,
         imagePath: String?,
-    ): Outcome {
-        val gate = AnswerGate(tmpl.stopMarkers, emitToken)
+    ): ModelStreamParser.Result {
+        val parser = ModelStreamParser(
+            stopMarkers = tmpl.stopMarkers,
+            knownTools = knownTools,
+            stopOnToolCall = true,
+        )
         val imageFd = imagePath?.let { path ->
             runCatching {
                 ParcelFileDescriptor.open(File(path), ParcelFileDescriptor.MODE_READ_ONLY).detachFd()
@@ -450,12 +509,13 @@ internal class GgufBackend(
         }
         nativeMutex.withLock {
             val c = ctx ?: error("GGUF engine is not loaded")
-            gate.onStop = { runCatching { c.stopCompletion() } }
-            c.setTokenCallback { chunk -> gate.feed(chunk) }
+            parser.onNativeStop = { runCatching { c.stopCompletion() } }
+            c.setTokenCallback { chunk -> parser.feed(chunk).forEach(emitEvent) }
             c.completion(params)
         }
-        val fin = gate.finish()
-        return Outcome(fin.text, fin.needsEmit, fin.streamed)
+        val fin = parser.finish()
+        fin.events.forEach(emitEvent)
+        return fin
     }
 
     companion object {
@@ -641,184 +701,5 @@ private class ChatTemplate(
             }
             return ChatTemplate(style)
         }
-    }
-}
-
-// -------------------------------------------------------------- stream gating --
-
-/**
- * Decides whether the model is producing a normal answer (stream it to the UI)
- * or a JSON tool call (buffer it until complete so it isn't shown to the user).
- * Also hides ` thinking...</think>` blocks and trims template stop markers.
- */
-private class AnswerGate(
-    stops: List<String>,
-    private val emit: (String) -> Unit,
-) {
-    /** Set before the first token; lets the gate interrupt native generation at a stop marker. */
-    var onStop: (() -> Unit)? = null
-
-    private val stopMarkers = stops.filter { it.isNotEmpty() }.sortedByDescending { it.length }
-    private val keepTail = ((stopMarkers.maxOfOrNull { it.length } ?: 1) - 1).coerceAtLeast(0)
-
-    private val head = StringBuilder()
-    private val out = StringBuilder()
-    private val shown = StringBuilder()
-    private val thinkBuf = StringBuilder()
-    private var decided = false
-    private var streaming = false
-    private var inThink = false
-    private var stopped = false
-    private var nativeStopped = false
-
-    data class Finished(val text: String, val needsEmit: Boolean, val streamed: Boolean)
-
-    /** The JNI wrapper ignores the `stop` parameter, so we trim markers and stop the loop ourselves. */
-    private fun stopNative() {
-        if (nativeStopped) return
-        nativeStopped = true
-        onStop?.invoke()
-    }
-
-    fun feed(chunk: String) {
-        if (chunk.isEmpty() || stopped) return
-        if (inThink) {
-            consumeThink(chunk)
-            return
-        }
-        if (decided) {
-            if (streaming) {
-                appendOutput(chunk)
-            } else {
-                head.append(chunk)
-                val hit = earliestStop(head)
-                if (hit >= 0) {
-                    head.setLength(hit)
-                    stopped = true
-                    stopNative()
-                }
-            }
-            return
-        }
-        head.append(chunk)
-        val trimmed = head.toString().trimStart()
-        if (trimmed.isEmpty()) return
-        val lower = trimmed.lowercase()
-
-        // Wait while the output could still become a  thinking block.
-        if (trimmed.length < THINK_OPEN.length && THINK_OPEN.startsWith(trimmed, ignoreCase = true)) return
-        if (trimmed.startsWith(THINK_OPEN, ignoreCase = true)) {
-            val rest = trimmed.substring(THINK_OPEN.length)
-            head.clear()
-            inThink = true
-            if (rest.isNotEmpty()) consumeThink(rest)
-            return
-        }
-
-        val first = trimmed[0]
-        val toolLikeStart = first == '{' || first == '`' ||
-            TOOL_PREFIXES.any { lower.startsWith(it) }
-        if (toolLikeStart) {
-            decided = true
-            streaming = false
-            return
-        }
-        if (lower.length < 6 && TOOL_PREFIXES.any { it.startsWith(lower) }) return
-
-        decided = true
-        streaming = true
-        val buffered = head.toString()
-        head.clear()
-        appendOutput(buffered)
-    }
-
-    private fun consumeThink(chunk: String) {
-        thinkBuf.append(chunk)
-        val joined = thinkBuf.toString()
-        val closeIdx = joined.indexOf(THINK_CLOSE, ignoreCase = true)
-        if (closeIdx >= 0) {
-            val rest = joined.substring(closeIdx + THINK_CLOSE.length)
-            thinkBuf.clear()
-            inThink = false
-            if (rest.isNotEmpty()) feed(rest)
-        }
-    }
-
-    private fun appendOutput(text: String) {
-        if (stopped || text.isEmpty()) return
-        out.append(text)
-        val hit = earliestStop(out)
-        if (hit >= 0) {
-            emitText(out.substring(0, hit))
-            out.clear()
-            stopped = true
-            stopNative()
-            return
-        }
-        if (out.length > keepTail) {
-            val n = out.length - keepTail
-            emitText(out.substring(0, n))
-            out.delete(0, n)
-        }
-    }
-
-    private fun earliestStop(s: CharSequence): Int {
-        var best = -1
-        for (m in stopMarkers) {
-            val i = s.indexOf(m, ignoreCase = false)
-            if (i >= 0 && (best < 0 || i < best)) best = i
-        }
-        return best
-    }
-
-    private fun emitText(s: String) {
-        if (s.isEmpty()) return
-        emit(s)
-        shown.append(s)
-    }
-
-    fun finish(): Finished {
-        if (decided && streaming) {
-            if (!stopped) {
-                val hit = earliestStop(out)
-                if (hit >= 0) {
-                    emitText(out.substring(0, hit))
-                } else {
-                    val raw = out.toString()
-                    val partial = trailingPartialStop(raw)
-                    val safe = if (partial > 0) raw.substring(0, raw.length - partial) else raw
-                    emitText(safe)
-                }
-                out.clear()
-            }
-            return Finished(shown.toString(), needsEmit = false, streamed = true)
-        }
-        if (inThink) return Finished("", needsEmit = false, streamed = false)
-        var candidate = head.toString()
-        val stopIdx = earliestStop(candidate)
-        if (stopIdx >= 0) candidate = candidate.substring(0, stopIdx)
-        candidate = candidate.trim()
-        return Finished(candidate, needsEmit = true, streamed = false)
-    }
-
-    /** Longest suffix of [s] that is a proper prefix of some stop marker. */
-    private fun trailingPartialStop(s: String): Int {
-        var max = 0
-        for (m in stopMarkers) {
-            val limit = minOf(m.length - 1, s.length)
-            for (len in limit downTo 1) {
-                if (s.regionMatches(s.length - len, m, 0, len)) {
-                    if (len > max) max = len
-                    break
-                }
-            }
-        }
-        return max
-    }
-
-    companion object {
-        private const val THINK_OPEN = " thinking"
-        private const val THINK_CLOSE = "</think>"
-        private val TOOL_PREFIXES = listOf("tool", "<tool", "json", "<|tool")
     }
 }

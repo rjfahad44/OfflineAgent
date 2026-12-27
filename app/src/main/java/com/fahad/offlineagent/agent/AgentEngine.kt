@@ -97,7 +97,7 @@ class AgentEngine(
      * The user's message is recorded on [AgentTools] first so any tool the model
      * decides to call is validated against what the user actually asked for.
      */
-    fun stream(request: ChatRequest): Flow<String> {
+    fun stream(request: ChatRequest): Flow<StreamEvent> {
         val b = checkNotNull(backend) { "Engine not initialized" }
         tools.beginRequest(request.text)
         return b.stream(request)

@@ -33,6 +33,8 @@ data class MessageEntity(
     val createdAt: Long,
     /** Optional image the user attached to this message (absolute file path). */
     val imagePath: String? = null,
+    /** Reasoning streamed before the visible answer; kept separate so it can be collapsed. */
+    @ColumnInfo(defaultValue = "''") val thinking: String = "",
     /** Token usage / speed statistics of an assistant reply. */
     @ColumnInfo(defaultValue = "0") val inputTokens: Int = 0,
     @ColumnInfo(defaultValue = "0") val outputTokens: Int = 0,

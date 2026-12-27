@@ -196,7 +196,7 @@ internal class LiteRtBackend(
         replaceConversation()
     }
 
-    override fun stream(request: ChatRequest): Flow<String> {
+    override fun stream(request: ChatRequest): Flow<StreamEvent> {
         // Reset stats before collection starts so a very early Stop never reads
         // the previous turn's usage.
         latestUsage = null
@@ -224,13 +224,56 @@ internal class LiteRtBackend(
         }
         synchronized(turnsLock) { turns += ChatTurn("user", request.text) }
         val answer = StringBuilder()
+        var answerBreakPending = false
+        val parser = ModelStreamParser(
+            stopMarkers = emptyList(),
+            knownTools = GgufToolbox(tools).knownToolNames,
+            stopOnToolCall = false,
+        )
+        fun trimAnswerWhitespace() {
+            while (answer.isNotEmpty() && answer.last().isWhitespace()) answer.setLength(answer.length - 1)
+        }
+
+        fun handle(event: StreamEvent) {
+            when (event) {
+                is StreamEvent.Answer -> if (event.delta.isNotEmpty()) {
+                    if (answerBreakPending) {
+                        answerBreakPending = false
+                        if (answer.isNotBlank()) {
+                            trimAnswerWhitespace()
+                            answer.append("\n\n")
+                        }
+                        answer.append(event.delta.trimStart())
+                    } else {
+                        answer.append(event.delta)
+                    }
+                }
+                is StreamEvent.ThinkingRecovered -> {
+                    val moved = event.answer
+                    if (moved.isNotEmpty() && answer.endsWith(moved)) {
+                        answer.setLength(answer.length - moved.length)
+                    }
+                    if (answer.isNotBlank()) answerBreakPending = true
+                }
+                is StreamEvent.ToolStarted, is StreamEvent.ToolFinished, StreamEvent.ThinkingFinished -> {
+                    if (answer.isNotBlank()) answerBreakPending = true
+                }
+                else -> Unit
+            }
+        }
         try {
             conv.sendMessageAsync(contents).collect { message ->
                 val chunk = message.toString()
                 if (chunk.isNotEmpty()) {
-                    answer.append(chunk)
-                    emit(chunk)
+                    for (event in parser.feed(chunk)) {
+                        handle(event)
+                        emit(event)
+                    }
                 }
+            }
+            for (event in parser.finish().events) {
+                handle(event)
+                emit(event)
             }
             val full = answer.toString()
             if (full.isNotBlank()) synchronized(turnsLock) { turns += ChatTurn("assistant", full) }

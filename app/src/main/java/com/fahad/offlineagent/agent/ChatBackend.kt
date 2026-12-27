@@ -58,7 +58,7 @@ internal interface ChatBackend {
     suspend fun hydrate(turns: List<ChatTurn>)
 
     /** Streams the reply. Cancelling the collector stops generation. */
-    fun stream(request: ChatRequest): Flow<String>
+    fun stream(request: ChatRequest): Flow<StreamEvent>
 
     /** Immediately interrupts any running native generation (safe from any thread). */
     fun stopGeneration()
