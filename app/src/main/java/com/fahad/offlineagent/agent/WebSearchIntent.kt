@@ -71,8 +71,8 @@ internal object WebSearchIntent {
                 val url = (item["url"] as? String).orEmpty().trim().take(MAX_URL_CHARS)
                 val snippet = (item["snippet"] as? String).orEmpty().trim().take(MAX_SNIPPET_CHARS)
                 append(index + 1).append(". ")
-                if (title.isNotEmpty()) append(title) else append("(untitled)")
-                if (url.isNotEmpty()) append(" — ").append(url)
+                if (title.isNotEmpty()) append("[").append(title).append("](")
+                if (url.isNotEmpty()) append(url).append(")")
                 if (snippet.isNotEmpty()) append("\n   ").append(snippet)
                 append('\n')
             }

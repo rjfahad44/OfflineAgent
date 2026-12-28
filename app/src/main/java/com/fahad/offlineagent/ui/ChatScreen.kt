@@ -73,6 +73,7 @@ import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Menu
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.PhotoLibrary
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.StopCircle
@@ -412,6 +413,25 @@ private fun AppTopBar(ui: ChatUiState, onMenu: () -> Unit, vm: ChatViewModel) {
                         }
                     }
                 }
+                if (ui.phase == Phase.Ready && ui.contextWindow > 0) {
+                    val pct = ((ui.contextUsed.toFloat() / ui.contextWindow) * 100).toInt().coerceIn(0, 100)
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        modifier = Modifier.padding(end = 4.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "✦ $pct%",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (pct >= 85) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
+                }
                 IconButton(onClick = vm::newChat, enabled = ui.phase == Phase.Ready) {
                     Icon(Icons.Outlined.Add, contentDescription = "New chat", modifier = Modifier.size(22.dp))
                 }
@@ -724,6 +744,7 @@ private fun ChatBody(ui: ChatUiState, vm: ChatViewModel) {
                             speaking = ui.speakingMessageId == msg.id,
                             onEdit = { editingMessage = msg },
                             onSpeak = { vm.toggleSpeak(msg.id) },
+                            onRegenerate = { vm.regenerateMessage(msg.id) },
                         )
                     }
                 }
@@ -924,10 +945,10 @@ private data class Suggestion(
 private fun EmptyState(modifier: Modifier, onPick: (String) -> Unit) {
     val suggestions = remember {
         listOf(
-            Suggestion(Icons.Outlined.Timer, "Set a timer", "“10 minutes for tea”", "Set a 10 minute timer for tea"),
-            Suggestion(Icons.Outlined.Edit, "Save a note", "“Call Ali at 9”", "Save a note: call Ali at 9 tomorrow"),
-            Suggestion(Icons.Outlined.BatteryStd, "Check my phone", "Battery and storage", "What's my battery and free storage?"),
-            Suggestion(Icons.Outlined.Apps, "Open an app", "Launch something", "Open WhatsApp"),
+            Suggestion(Icons.Outlined.Search, "Search web", "Latest news & facts", "Search the web for latest tech news"),
+            Suggestion(Icons.Outlined.Edit, "Search notes", "Offline local RAG", "Search my notes for call Ali"),
+            Suggestion(Icons.Outlined.AutoAwesome, "Brainstorm", "Explain & synthesize", "Explain quantum computing in simple terms"),
+            Suggestion(Icons.Outlined.Timer, "Set a timer", "10 minutes for tea", "Set a 10 minute timer for tea"),
         )
     }
 
@@ -1024,6 +1045,7 @@ private fun MessageRow(
     speaking: Boolean,
     onEdit: () -> Unit,
     onSpeak: () -> Unit,
+    onRegenerate: () -> Unit,
 ) {
     if (msg.role == Role.User) {
         Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
@@ -1120,6 +1142,7 @@ private fun MessageRow(
                         msg = msg,
                         speaking = speaking,
                         onSpeak = onSpeak,
+                        onRegenerate = onRegenerate,
                     )
                 }
             }
@@ -1319,8 +1342,9 @@ private fun MessageActions(
     msg: ChatMessage,
     speaking: Boolean,
     onSpeak: () -> Unit,
-    onEdit: (() -> Unit)? = null,
     modifier: Modifier = Modifier.padding(top = 2.dp),
+    onEdit: (() -> Unit)? = null,
+    onRegenerate: (() -> Unit)? = null,
     horizontalArrangement: Arrangement.Horizontal = Arrangement.Start,
 ) {
     val clipboard = LocalClipboardManager.current
@@ -1354,6 +1378,19 @@ private fun MessageActions(
                     tint = if (speaking) MaterialTheme.colorScheme.primary
                     else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
                 )
+            }
+            if (onRegenerate != null) {
+                IconButton(
+                    onClick = onRegenerate,
+                    modifier = Modifier.size(28.dp),
+                ) {
+                    Icon(
+                        Icons.Outlined.Refresh,
+                        contentDescription = "Regenerate response",
+                        modifier = Modifier.size(15.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
+                    )
+                }
             }
         }
         if (msg.role == Role.User && !msg.streaming && onEdit != null && msg.dbId != null) {

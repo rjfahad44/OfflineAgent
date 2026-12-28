@@ -34,6 +34,7 @@ internal object ToolLabelCatalog {
         "searchnotes" -> ToolLabels("Searching notes…", "Notes searched", "Couldn't search notes")
         "sum" -> ToolLabels("Calculating…", "Calculated", "Couldn't calculate")
         "web_search" -> ToolLabels("Searching the web…", "Web search done", "Couldn't search the web")
+        "local_search" -> ToolLabels("Searching local notes…", "Local notes searched", "Couldn't search local notes")
         "listapps" -> ToolLabels("Listing apps…", "Apps listed", "Couldn't list apps")
         "openapp" -> ToolLabels("Opening app…", "App opened", "Couldn't open app")
         "getbatterystatus" -> ToolLabels("Checking battery…", "Battery checked", "Couldn't check battery")

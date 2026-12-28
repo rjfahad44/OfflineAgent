@@ -25,6 +25,7 @@ class AgentEngine(
     private val store: ModelStore,
     private val tools: AgentTools,
     private val settings: SettingsStore,
+    private val localSearch: com.fahad.offlineagent.data.LocalSearchManager? = null,
 ) {
     private val appContext = context.applicationContext
     private val lock = Mutex()
@@ -100,19 +101,17 @@ class AgentEngine(
      * Streams the reply. Cancelling the collector stops generation.
      *
      * Before generation starts, the app deterministically checks whether the
-     * message needs live web information. If so, and the phone is online, it
-     * runs `web_search` itself and appends the results to the prompt: small
-     * models often skip tool calls, so this makes fresh information reliable.
-     * The user's message is recorded on [AgentTools] first so any other tool
-     * the model decides to call is validated against what the user actually
-     * asked for.
+     * message needs live web information (when online) or local notes/memory (when offline
+     * or querying notes).
      */
     fun stream(request: ChatRequest): Flow<StreamEvent> {
         val b = checkNotNull(backend) { "Engine not initialized" }
         return flow {
             var effective = request
             var preFetched = false
-            if (WebSearchIntent.shouldSearch(request.text) && NetworkStatus.isOnline(appContext)) {
+            val isOnline = NetworkStatus.isOnline(appContext)
+
+            if (WebSearchIntent.shouldSearch(request.text) && isOnline) {
                 emit(StreamEvent.ToolStarted(PRE_SEARCH_TOOL_ID, "web_search"))
                 val result = withContext(Dispatchers.IO) {
                     webSearch.search(WebSearchIntent.query(request.text))
@@ -121,16 +120,30 @@ class AgentEngine(
                 val failed = result["error"] != null || !results
                 emit(StreamEvent.ToolFinished(PRE_SEARCH_TOOL_ID, failed))
                 val block = WebSearchIntent.formatResult(result)
-                effective = request.copy(
-                    extraContext = joinExtraContext(request.extraContext, block),
+                effective = effective.copy(
+                    extraContext = joinExtraContext(effective.extraContext, block),
                     webSearchPreFetched = true,
                 )
                 preFetched = true
+            } else if (!isOnline || localSearch != null) {
+                // Offline search / RAG retrieval for local notes & memories
+                val localBlock = withContext(Dispatchers.IO) {
+                    localSearch?.searchLocal(request.text)
+                }
+                if (localBlock != null && localBlock.isNotBlank()) {
+                    emit(StreamEvent.ToolStarted(LOCAL_SEARCH_TOOL_ID, "local_search"))
+                    emit(StreamEvent.ToolFinished(LOCAL_SEARCH_TOOL_ID, false))
+                    effective = effective.copy(
+                        extraContext = joinExtraContext(effective.extraContext, localBlock),
+                    )
+                }
             }
+
             tools.beginRequest(request.text, preFetched)
             emitAll(b.stream(effective))
         }
     }
+
 
     private fun joinExtraContext(existing: String, addition: String): String =
         listOf(existing.trim(), addition.trim())
@@ -163,5 +176,6 @@ class AgentEngine(
     private companion object {
         /** UI-only id for the app-run pre-search; backend tool ids are positive. */
         const val PRE_SEARCH_TOOL_ID = Long.MIN_VALUE
+        const val LOCAL_SEARCH_TOOL_ID = Long.MIN_VALUE + 1
     }
 }

@@ -130,14 +130,14 @@ internal class LiteRtBackend(
     private fun systemPrompt(online: Boolean): String =
         NetworkStatus.withStatus(settings.get().effectivePrompt(DEFAULT_SYSTEM_PROMPT), online)
 
-    /** Turns that fit in ~55% of the context window, oldest dropped first. */
+    /** Turns that fit in ~60% of the context window, oldest dropped first. */
     private fun historySnapshot(): List<ChatTurn> {
         val all = synchronized(turnsLock) { turns.toList() }
-        val budget = (contextWindowTokens * 0.55).toInt().coerceAtLeast(256)
+        val budget = (contextWindowTokens * 0.60).toInt().coerceAtLeast(256)
         val kept = ArrayDeque<ChatTurn>()
         var used = 0
         for (turn in all.asReversed()) {
-            val cost = estimateTokens(turn.text) + 8
+            val cost = TokenEstimator.estimateTurnTokens(turn.role, turn.text)
             if (used + cost > budget && kept.isNotEmpty()) break
             kept.addFirst(turn)
             used += cost
@@ -376,12 +376,10 @@ internal class LiteRtBackend(
         latestUsage = null
     }
 
-    private fun estimateTokens(text: String): Int = (text.length + 2) / 3
-
     private fun estimateHistoryTokens(): Int {
         val all = synchronized(turnsLock) { turns.toList() }
-        return all.sumOf { estimateTokens(it.text) + 8 } +
-            estimateTokens(systemPrompt(NetworkStatus.isOnline(appContext)))
+        return all.sumOf { TokenEstimator.estimateTurnTokens(it.role, it.text) } +
+            TokenEstimator.estimateTurnTokens("system", systemPrompt(NetworkStatus.isOnline(appContext)))
     }
 
     /** Reuses the live conversation, or opens a new one after a failed turn. */

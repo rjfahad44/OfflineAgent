@@ -1297,6 +1297,100 @@ class ChatViewModel(
         job.start()
     }
 
+    /** Regenerates the reply for a given message ID (or its preceding user prompt). */
+    fun regenerateMessage(messageId: Long) {
+        val state = _ui.value
+        if (state.generating || state.phase != Phase.Ready) return
+        val index = state.messages.indexOfFirst { it.id == messageId }
+        if (index < 0) return
+        val targetMsg = state.messages[index]
+        val userMsg = if (targetMsg.role == Role.User) targetMsg
+        else state.messages.take(index).lastOrNull { it.role == Role.User } ?: return
+
+        val oldGen = genJob
+        if (state.generating || oldGen != null) {
+            tickerJob?.cancel()
+            tickerJob = null
+            if (oldGen != null) {
+                agent.stopGeneration()
+                oldGen.cancel()
+            }
+        }
+        speaker.stop()
+        ++navSeq
+        activeGenId = 0
+
+        val userIndex = state.messages.indexOfFirst { it.id == userMsg.id }
+        if (userIndex < 0) return
+        val threadId = state.activeThreadId
+        val priorMessages = state.messages.take(userIndex)
+        val priorTurns = priorMessages.mapNotNull { it.toTurn() }
+        val replyId = nextId++
+        val token = ++genCounter
+        activeGenId = token
+        val now = System.currentTimeMillis()
+        val reply = ChatMessage(
+            replyId,
+            Role.Agent,
+            "",
+            streaming = true,
+            timestamp = now,
+            activity = "Thinking…",
+        )
+        _ui.update { s ->
+            s.copy(
+                messages = priorMessages + userMsg + reply,
+                generating = true,
+                pendingImage = null,
+                screen = Screen.Chat,
+                error = null,
+            )
+        }
+
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                oldGen?.join()
+                val dbId = userMsg.dbId
+                if (threadId != null && dbId != null) {
+                    withContext(Dispatchers.IO) {
+                        history.deleteMessagesAfter(threadId, dbId)
+                    }
+                }
+                val extra = withContext(Dispatchers.IO) { prepareMemory(userMsg.text) }
+                currentCoroutineContext().ensureActive()
+                conversationLock.withLock {
+                    if (activeGenId != token) return@withLock
+                    runCatching { agent.hydrate(priorTurns) }
+                    backendThreadId = threadId
+                    if (activeGenId == token) {
+                        _ui.update { s ->
+                            if (activeGenId != token) s
+                            else s.copy(
+                                modelThreadId = threadId,
+                                contextWindow = agent.contextWindow.takeIf { w -> w > 0 } ?: s.contextWindow,
+                                contextUsed = agent.contextUsed,
+                            )
+                        }
+                    }
+                    generateReply(threadId ?: -1L, replyId, userMsg.text, userMsg.imagePath, extra, token)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                if (activeGenId == token) publishError(replyId, t.message ?: "unknown error", token)
+            } finally {
+                if (activeGenId == token) {
+                    genJob = null
+                    _ui.update { it.copy(generating = false) }
+                    updateContextFromAgent()
+                    refreshThreads()
+                }
+            }
+        }
+        genJob = job
+        job.start()
+    }
+
     /**
      * Streams [prompt] into [replyId] and updates its live activity, stats and
      * the context meter. Must be called while holding [conversationLock].

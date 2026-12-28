@@ -35,12 +35,14 @@ class AppContainer(app: Application) {
     val modelStore = ModelStore(app)
     val modelDownloader by lazy { ModelDownloader(app, modelStore) }
     val settingsStore = SettingsStore(app)
+    val localSearchManager by lazy { com.fahad.offlineagent.data.LocalSearchManager(db.noteDao(), memory) }
     val agent by lazy {
         AgentEngine(
             context = app,
             store = modelStore,
             tools = AgentTools(app, db.noteDao()),
             settings = settingsStore,
+            localSearch = localSearchManager,
         )
     }
     val historyDao by lazy { db.historyDao() }
